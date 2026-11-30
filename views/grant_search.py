@@ -362,25 +362,44 @@ if not agencies:
     st.warning('No agencies found in GCS.')
     st.stop()
 
+# Topic partition — the same Streamlit-side grouping Bulk Matching uses
+# (data/all-topics/partitions.json, managed in the Topic Partitions page). Picking
+# a partition scopes the agency folders below, so one company can be test-matched
+# against an experimental group without the main pool's folders in the way.
+_part_data = uc.load_partitions(_get_storage_client())
+_part_sel  = st.selectbox(
+    'Topic partition', uc.partition_names(_part_data) + ['All partitions'],
+    index=0, key='gs_partition',
+    help='Groups the topic folders below. Pick a partition to scope the search '
+         'to it; manage partitions in the Topic Partitions page.',
+)
+scoped = (agencies if _part_sel == 'All partitions'
+          else uc.agencies_in_partition(_part_sel, agencies, _part_data))
+if not scoped:
+    st.info(f'No topic folders are assigned to `{_part_sel}` yet.')
+
 # Quick-select buttons run before the checkboxes are created, so writing their
 # session-state keys here is what sets the widget values for this run.
 qs1, qs2, _qs3 = st.columns([1, 1, 6])
 if qs1.button('Select all', key='gs_agency_all'):
-    for agency in agencies:
+    for agency in scoped:
         st.session_state[f'gs_agency_{agency}'] = True
     st.rerun()
 if qs2.button('Deselect all', key='gs_agency_none'):
-    for agency in agencies:
+    for agency in scoped:
         st.session_state[f'gs_agency_{agency}'] = False
     st.rerun()
 
-cols = st.columns(min(len(agencies), 6))
-selected = [
-    agency for i, agency in enumerate(agencies)
-    if cols[i % len(cols)].checkbox(
-        agency, value=agency not in _DEFAULT_OFF_AGENCIES, key=f'gs_agency_{agency}'
-    )
-]
+if scoped:
+    cols = st.columns(min(len(scoped), 6))
+    selected = [
+        agency for i, agency in enumerate(scoped)
+        if cols[i % len(cols)].checkbox(
+            agency, value=agency not in _DEFAULT_OFF_AGENCIES, key=f'gs_agency_{agency}'
+        )
+    ]
+else:
+    selected = []
 
 _award_sources = _list_award_sources()
 _selected_awards: list[str] = []

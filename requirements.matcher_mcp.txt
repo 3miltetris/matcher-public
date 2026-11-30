@@ -13,6 +13,9 @@ fastmcp>=3.3.0,<4
 py-key-value-aio[firestore]>=0.4.4,<0.5.0
 cryptography>=42,<46
 openai>=3.7.0,<4
+# write_contact_messages (Haiku). Same pin as every other image — see CLAUDE.md
+# "SDK version pins"; never pass temperature/top_p/top_k.
+anthropic>=1.3.0,<2
 pandas>=2.0.0
 numpy>=1.26.0
 pyarrow>=14.0.0

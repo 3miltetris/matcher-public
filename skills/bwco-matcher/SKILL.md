@@ -33,6 +33,9 @@ which tool to use for which job.
   underwater drones"). Returns one row per company with the folder it is in and a
   0-1 score. Use this when you have a capability in mind but not a name;
   `search_companies` is for when you know the name.
+- **Write outreach for search results:** `write_contact_messages` — a custom
+  message per company found by `search_contacts`. See **Custom messages** below;
+  the same ask → example → confirm flow applies.
 - **Find grants:** `search_grants` — ranks open grant topics against a typed
   technology description.
 - **Find a person:** `search_resumes`.
@@ -177,6 +180,36 @@ company and grant. Never invent one or skip the confirmation:
    email pre-write, so the run also writes the default `subject_line` and
    `ai_message` columns.
 5. The messages appear as extra columns in `get_match_results`.
+
+#### Custom messages for contact-search results
+
+After `search_contacts`, the same flow writes a message for each company found,
+with `write_contact_messages` (no job, no confirm token — it runs in a few
+seconds at about $0.001 per message, against the person's daily cap):
+
+1. **Ask** whether they'd like a custom message for these companies, unless
+   they already said.
+2. **Ask what it should say and for an example** of the exact output, and for
+   any **note** every message may reference (an event, an opportunity, an
+   offer — e.g. "our Dec 4 ag-tech demo day").
+3. **Confirm with a different example** you write yourself (another made-up
+   company, same format/tone/length). Revise until they say yes.
+4. Call `write_contact_messages` with:
+   - `companies` — a JSON array of `{"company_key", "source"}` copied **exactly**
+     from the search results (≤50);
+   - `custom_messages` — the same shape as for `run_matching`, but the columns
+     are `company_name`, `website`, `industry`, `company_summary`,
+     `first_name`, `last_name`, `query`, `note` (default `company_name`,
+     `company_summary`, `query`, `note`). Add `first_name` to greet by name —
+     only lead sources with contacts (apollo, …) have one; the clients pool
+     does not, so tell the writer what to do when it is missing;
+   - `query` — the search query that found them; `note` — the context.
+   At most 5 messages and 100 messages in total per call.
+5. Show the messages (a table works well) and mention `saved_to` (the CSV
+   record). If `not_written` lists companies, the time budget ran out — call
+   again with just those. `not_found` means a key/source didn't match; re-run
+   the search rather than guessing. A blank message with an `errors` entry was
+   declined or failed for that company only.
 
 Remember a contact source (apollo, clients…) is **what gets scored**; an agency
 (DOD, SAM-GOV…) is **what it is scored against** — SAM-GOV is an agency, not a

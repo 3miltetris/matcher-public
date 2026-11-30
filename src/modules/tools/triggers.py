@@ -33,7 +33,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -41,7 +40,7 @@ from datetime import date, datetime, timezone
 from google.api_core.exceptions import NotFound, PreconditionFailed
 
 from src.modules import gcs_write as gw, job_control as jc
-from src.modules.tools import runs as t_runs
+from src.modules.tools import custom_messages as cmsg, runs as t_runs
 
 BUCKET = 'cc-matcher-bucket-jeg-v1'
 
@@ -355,84 +354,18 @@ _RESERVED_OUTPUT_COLUMNS = set(CUSTOM_MESSAGE_COLUMNS) | {
     'client_docs_data', 'client_docs_summary', 'docs_updated_at',
     'client_meetings_data', 'client_meetings_summary', 'meetings_updated_at',
 }
-_MAX_CUSTOM_MESSAGES = 5
-_MAX_INSTRUCTIONS_CHARS = 4000
-_MAX_EXAMPLE_CHARS = 2000
-_OUTPUT_NAME_RE = re.compile(r'^[a-z][a-z0-9_]{0,39}$')
-
-
 def _parse_custom_messages(raw):
-    """(messages, error). `raw` is a list of dicts or its JSON string (the MCP
-    tool passes a string). Each message: name (the output column), instructions
-    (what to write), optional example (a sample of the exact output wanted),
-    optional columns (match-row inputs, default company + grant summary) and
-    word_limit (default 60). Returned normalised so the confirm token signs it."""
-    if raw in (None, '', [], ()):
-        return [], None
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return None, 'custom_messages must be a JSON array of message objects'
-    if isinstance(raw, dict):
-        raw = [raw]
-    if not isinstance(raw, list):
-        return None, 'custom_messages must be a JSON array of message objects'
-    if len(raw) > _MAX_CUSTOM_MESSAGES:
-        return None, f'at most {_MAX_CUSTOM_MESSAGES} custom messages per run'
-    out, names = [], set()
-    for i, m in enumerate(raw, 1):
-        if not isinstance(m, dict):
-            return None, f'custom message {i} must be an object'
-        name = str(m.get('name', '') or '').strip().lower()
-        if not _OUTPUT_NAME_RE.match(name):
-            return None, (f'custom message {i}: name must be a lowercase column name '
-                          '(letters, digits, underscores; e.g. "intro_line")')
-        if name in _RESERVED_OUTPUT_COLUMNS:
-            return None, f'custom message {i}: "{name}" is already an output column'
-        if name in names:
-            return None, f'custom message {i}: duplicate name "{name}"'
-        names.add(name)
-        instructions = str(m.get('instructions', '') or '').strip()
-        if not instructions:
-            return None, f'custom message {i} ("{name}"): instructions are required'
-        if len(instructions) > _MAX_INSTRUCTIONS_CHARS:
-            return None, (f'custom message {i} ("{name}"): instructions exceed '
-                          f'{_MAX_INSTRUCTIONS_CHARS} characters')
-        example = str(m.get('example', '') or '').strip()
-        if len(example) > _MAX_EXAMPLE_CHARS:
-            return None, (f'custom message {i} ("{name}"): example exceeds '
-                          f'{_MAX_EXAMPLE_CHARS} characters')
-        cols = _as_list(m.get('columns')) or list(_DEFAULT_MESSAGE_COLUMNS)
-        bad = [c for c in cols if c not in CUSTOM_MESSAGE_COLUMNS]
-        if bad:
-            return None, (f'custom message {i} ("{name}"): unknown columns {bad}; '
-                          f'choose from {list(CUSTOM_MESSAGE_COLUMNS)}')
-        try:
-            wl = m.get('word_limit')
-            word_limit = 60 if wl in (None, '') else int(wl)
-        except (TypeError, ValueError):
-            return None, f'custom message {i} ("{name}"): word_limit must be a number'
-        if not 1 <= word_limit <= 500:
-            return None, f'custom message {i} ("{name}"): word_limit must be 1-500'
-        out.append({'name': name, 'instructions': instructions, 'example': example,
-                    'columns': cols, 'word_limit': word_limit})
-    return out, None
+    """(messages, error) — custom_messages.parse() over the match-row columns.
+    Returned normalised so the confirm token signs it."""
+    return cmsg.parse(raw, allowed_columns=CUSTOM_MESSAGE_COLUMNS,
+                      default_columns=_DEFAULT_MESSAGE_COLUMNS,
+                      reserved=_RESERVED_OUTPUT_COLUMNS)
 
 
 def custom_message_system(msg: dict) -> str:
-    """The system prompt matching_job runs for one custom message. The example
-    is a style/format reference, never text to copy, so every row is written
-    fresh from its own company and topic."""
-    parts = [msg['instructions'].strip()]
-    if msg.get('example'):
-        parts.append('Match the format, tone and length of this example exactly, '
-                     'but write it fresh from the company and grant details '
-                     "provided — never reuse the example's specifics:\n"
-                     f"<example>\n{msg['example']}\n</example>")
-    parts.append('Use no more than {word_limit} words. Respond with only the '
-                 'message text — no preamble, labels, quotes or notes.')
-    return '\n\n'.join(parts)
+    """The system prompt matching_job runs for one custom message ({word_limit}
+    left for the job to fill)."""
+    return cmsg.system_prompt(msg)
 
 
 def _resolve_matching(gcs_client, args: dict, bucket: str):

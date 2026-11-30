@@ -36,7 +36,8 @@ from google.cloud import storage
 
 from services.matcher_mcp import audit as au, auth
 from src.modules.tools import (
-    attention as t_att, company_lookup as t_co, match_options as t_mo,
+    attention as t_att, company_lookup as t_co, contact_messages as t_cmsg,
+    match_options as t_mo,
     onboarding as t_ob, runs as t_runs, search as t_search, triggers as t_trig,
 )
 
@@ -254,6 +255,19 @@ def build_server():
     _prewarm_contact_index(gcs)
 
     _jobs_box: dict = {}
+    _anth_box: dict = {}
+
+    def _anthropic_client():
+        """An Anthropic client for write_contact_messages, built once on first
+        use — lazy like openai/fastmcp, so a missing key breaks only that tool."""
+        if 'c' not in _anth_box:
+            key = os.environ.get('ANTHROPIC_API_KEY', '')
+            if not key:
+                raise RuntimeError('ANTHROPIC_API_KEY is not set, so messages '
+                                   'cannot be written')
+            from anthropic import Anthropic
+            _anth_box['c'] = Anthropic(api_key=key)
+        return _anth_box['c']
 
     def _jobs_client():
         """A Cloud Run JobsClient (ADC), built once, only when a trigger fires —
@@ -337,11 +351,69 @@ def build_server():
         0-1 relevance score. Coverage is reported by folder name in
         `sources_searched` / `sources_no_embeddings` / `sources_incomplete`; if
         `complete` is false, say which folders were not finished. Scores are
-        comparable only within one source."""
+        comparable only within one source. To write outreach messages for the
+        results, see write_contact_messages (ask the person first)."""
         args = {'query': query, 'source': source, 'limit': limit}
         r = run_tool('search_contacts', lambda: t_search.search_contacts(
             gcs, embed_query, query, source=(source or None), limit=limit), args)
         return _emit(r)
+
+    @mcp.tool()
+    def write_contact_messages(companies: str, custom_messages: str,
+                               query: str = '', note: str = '') -> str:
+        """Write custom outreach messages for companies found with
+        search_contacts — one message per company per custom message, written
+        from each company's FULL summary (not the truncated search snippet), its
+        first contact's name when the source has one, the search `query`, and an
+        optional `note` (an event, an opportunity, an offer) every message may
+        reference.
+
+        `companies` is a JSON array of {"company_key", "source"} objects copied
+        exactly from search_contacts results (≤50). `custom_messages` is the same
+        JSON array run_matching takes: {"name": "intro_line", "instructions":
+        "...", "example": "...", "columns": [...], "word_limit": 60}; columns
+        here are company_name, website, industry, company_summary, first_name,
+        last_name, query, note (default company_name, company_summary, query,
+        note). ≤5 messages and ≤100 messages total per call.
+
+        After search_contacts returns results:
+          1. If the person has not said whether they want messages written for
+             these companies, ASK whether they would like a custom message.
+          2. If yes, ASK what the message should say and for an example of the
+             exact output they want (and any note/context to include).
+          3. Write a DIFFERENT example yourself — same format, tone and length,
+             about a different made-up company — show it, and ask them to confirm
+             that is exactly the output they want. Revise until they confirm.
+             Only then call this tool.
+        Costs about $0.001 per message (Haiku), counted against the person's
+        daily cap. Returns the messages per company plus `saved_to` (a CSV in the
+        bucket); call again with just `not_written` companies if any remain."""
+        args = {'companies': companies, 'custom_messages': custom_messages,
+                'query': query, 'note': note}
+        try:
+            actor = auth.require_actor(_current_claims)
+        except auth.AccessDenied as e:
+            au.record(gcs, email='', tool='write_contact_messages', args=args,
+                      outcome='denied')
+            return _emit({'error': str(e)})
+        try:
+            client = _anthropic_client()
+        except Exception as e:  # noqa: BLE001
+            au.record(gcs, email=actor.email, tool='write_contact_messages',
+                      args=args, outcome='error')
+            return _emit({'error': f'server misconfigured: {e}'})
+        try:
+            r = t_cmsg.write_contact_messages(
+                gcs, client, companies, custom_messages, query=query, note=note,
+                email=actor.email)
+            au.record(gcs, email=actor.email, tool='write_contact_messages',
+                      args=args, outcome='error' if 'error' in r else 'ok',
+                      cost_usd=float(r.get('cost_usd') or 0.0))
+            return _emit(r)
+        except Exception as e:  # noqa: BLE001
+            au.record(gcs, email=actor.email, tool='write_contact_messages',
+                      args=args, outcome='error')
+            return _emit({'error': f'{type(e).__name__}: {e}'})
 
     @mcp.tool()
     def get_profile(company_key: str) -> str:

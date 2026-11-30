@@ -15,6 +15,8 @@ intended end state, down from fourteen.
 """
 
 import io
+import json
+from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
@@ -167,3 +169,95 @@ def load_parquets_from_prefix(
 
 # Cloud Run job plumbing (write_job_config / trigger_job / poll_status /
 # job_name) is imported from src.modules.job_control at the top of this file.
+
+
+# ── Grant-topic partitions ───────────────────────────────────────────────────
+#
+# A *partition* is a named, user-editable grouping of the agency folders under
+# data/all-topics/processed/, so experimental topic sources (Air Force email
+# solicitations, non-US grants, one-off batches) can be matched in isolation
+# without polluting the main pool. This is a PURELY STREAMLIT-SIDE convenience:
+# the mapping lives in one JSON blob, nothing moves in GCS, and the matching job
+# and MCP never see it — a partition just narrows the flat `agencies` list the
+# Bulk Matching / Grant Search views already build.
+#
+# Each agency folder belongs to exactly one partition. Any folder not named in
+# `assignments` (a brand-new import, or one whose partition was deleted) resolves
+# to MAIN_POOL, which is always present and can never be renamed or deleted — so
+# a read failure or a missing blob fails safe to "everything in the main pool".
+
+MAIN_POOL       = 'Main pool'
+PARTITIONS_BLOB = 'data/all-topics/partitions.json'
+
+
+def load_partitions(client: storage.Client) -> dict:
+    """{'partitions': [...], 'assignments': {agency: partition}}.
+
+    MAIN_POOL is guaranteed present and first. A missing blob or any read error
+    fails safe to every folder in the main pool.
+    """
+    fallback = {'partitions': [MAIN_POOL], 'assignments': {}}
+    try:
+        blob = client.bucket(BUCKET).blob(PARTITIONS_BLOB)
+        if not blob.exists():
+            return fallback
+        data = json.loads(blob.download_as_text())
+    except Exception:
+        return fallback
+
+    names = [str(n) for n in data.get('partitions', []) if str(n).strip()]
+    # MAIN_POOL first, de-duplicated, order otherwise preserved.
+    ordered = [MAIN_POOL] + [n for n in names if n != MAIN_POOL]
+    seen, partitions = set(), []
+    for n in ordered:
+        if n not in seen:
+            seen.add(n)
+            partitions.append(n)
+
+    assignments = {
+        str(k): str(v)
+        for k, v in (data.get('assignments') or {}).items()
+        if str(v).strip()
+    }
+    return {'partitions': partitions, 'assignments': assignments}
+
+
+def save_partitions(client: storage.Client, data: dict,
+                    user_email: str | None = None) -> None:
+    """Persist the partition map, stamping updated_at/updated_by. Drops any
+    MAIN_POOL assignments (MAIN_POOL is the implicit default, never stored)."""
+    partitions = [MAIN_POOL] + [
+        n for n in data.get('partitions', []) if n and n != MAIN_POOL
+    ]
+    assignments = {
+        k: v for k, v in (data.get('assignments') or {}).items()
+        if v and v != MAIN_POOL
+    }
+    payload = {
+        'partitions':  partitions,
+        'assignments': assignments,
+        'updated_at':  datetime.now(timezone.utc).isoformat(),
+        'updated_by':  user_email or '',
+    }
+    client.bucket(BUCKET).blob(PARTITIONS_BLOB).upload_from_string(
+        json.dumps(payload, indent=2), content_type='application/json'
+    )
+
+
+def partition_of(agency: str, data: dict) -> str:
+    """The partition an agency folder belongs to — MAIN_POOL when unlisted or
+    when its stored partition no longer exists."""
+    name = data.get('assignments', {}).get(agency, MAIN_POOL)
+    return name if name in data.get('partitions', [MAIN_POOL]) else MAIN_POOL
+
+
+def agencies_in_partition(name: str, all_agencies: list, data: dict) -> list:
+    """The agency folders in a partition, in `all_agencies` order. For MAIN_POOL
+    this is every folder that resolves to MAIN_POOL (unlisted or dangling ones
+    included), which is what makes a default run exclude experimental folders."""
+    return [a for a in all_agencies if partition_of(a, data) == name]
+
+
+def partition_names(data: dict) -> list:
+    """Partition names with MAIN_POOL first."""
+    return [MAIN_POOL] + [n for n in data.get('partitions', []) if n != MAIN_POOL]

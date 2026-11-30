@@ -26,6 +26,7 @@ from google.cloud import run_v2, storage
 from google.oauth2 import service_account
 
 import src.modules.pools as pl
+import src.modules.ui_common as uc
 from src.modules.email_generator import DEFAULT_SUBJECT_SYSTEM, DEFAULT_JOSIAH_SYSTEM
 from src.modules.grant_utils import (normalize_grant_columns, drop_dead_topics,
                                       add_record_kind)
@@ -338,24 +339,44 @@ if not grant_agencies:
     st.warning('No grant agencies found in GCS.')
     st.stop()
 
+# Topic partition — a Streamlit-side grouping (data/all-topics/partitions.json,
+# managed in the Topic Partitions page) that scopes which agency folders this run
+# offers. Default 'Main pool' excludes anything filed into a test partition, so
+# experimental sources never pollute a normal bulk run. The job is unaffected —
+# it just receives whichever (scoped) agencies end up checked.
+_part_data  = uc.load_partitions(gcs_client)
+_part_sel   = st.selectbox(
+    'Topic partition', uc.partition_names(_part_data) + ['All partitions'],
+    index=0, key='bm_partition',
+    help='Groups the topic folders below. Pick a partition to scope the run to '
+         'it; manage partitions in the Topic Partitions page.',
+)
+scoped_agencies = (grant_agencies if _part_sel == 'All partitions'
+                   else uc.agencies_in_partition(_part_sel, grant_agencies, _part_data))
+if not scoped_agencies:
+    st.info(f'No topic folders are assigned to `{_part_sel}` yet.')
+
 # Quick-select buttons run before the checkboxes are created, so writing their
 # session-state keys here is what sets the widget values for this run.
 ags1, ags2, _ags3 = st.columns([1, 1, 6])
 if ags1.button('Select all', key='bm_agency_all'):
-    for ag in grant_agencies:
+    for ag in scoped_agencies:
         st.session_state[f'bm_agency_{ag}'] = True
     st.rerun()
 if ags2.button('Deselect all', key='bm_agency_none'):
-    for ag in grant_agencies:
+    for ag in scoped_agencies:
         st.session_state[f'bm_agency_{ag}'] = False
     st.rerun()
 
-ag_cols = st.columns(min(len(grant_agencies), 6))
-selected_agencies = [
-    ag
-    for i, ag in enumerate(grant_agencies)
-    if ag_cols[i % len(ag_cols)].checkbox(ag, value=True, key=f'bm_agency_{ag}')
-]
+if scoped_agencies:
+    ag_cols = st.columns(min(len(scoped_agencies), 6))
+    selected_agencies = [
+        ag
+        for i, ag in enumerate(scoped_agencies)
+        if ag_cols[i % len(ag_cols)].checkbox(ag, value=True, key=f'bm_agency_{ag}')
+    ]
+else:
+    selected_agencies = []
 
 if st.button('Load Topics', type='primary', disabled=not selected_agencies):
     with st.spinner('Loading grant topics…'):

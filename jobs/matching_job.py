@@ -250,22 +250,36 @@ async def _generate_email_batch(
     async with AsyncOpenAI(api_key=openai_key) as oai, \
                AsyncAnthropic(api_key=anth_key) as anth:
         async def _one(idx: int, row: dict) -> tuple[int, dict]:
+            async def _safe(coro, label: str) -> str:
+                # A refused or failed subject/body must not abort the whole run:
+                # this gather and the outer one have no return_exceptions, so a bare
+                # EmptyResponseError (a Claude refusal — the documented dried/powdered
+                # biologics class) would propagate out of asyncio.run and discard the
+                # whole segment after AI validation was already paid for. A blank cell
+                # reads as "not written", exactly as the custom-prompt guard below.
+                try:
+                    return await coro
+                except Exception as e:  # noqa: BLE001
+                    print(f'  {label} failed for row {idx}: '
+                          f'{type(e).__name__}: {e}', flush=True)
+                    return ''
+
             subject, body = await asyncio.gather(
-                async_generate_subject_line(
+                _safe(async_generate_subject_line(
                     company_summary=str(row.get('company_summary', '') or ''),
                     agency=_row_agency(row),
                     openai_client=oai,
                     anth_client=anth,
                     word_limit=subject_cfg.get('word_limit', 15),
                     system_override=subject_cfg.get('system') or None,
-                ),
-                async_josiah_copy(
+                ), 'subject_line'),
+                _safe(async_josiah_copy(
                     company_summary=str(row.get('company_summary', '') or ''),
                     grant_summary=str(row.get('grant_summary', '') or ''),
                     word_limit=message_cfg.get('word_limit', 15),
                     anth_client=anth,
                     system_override=message_cfg.get('system') or None,
-                ),
+                ), 'ai_message'),
             )
             outputs: dict = {'subject_line': subject, 'ai_message': body}
             for cp in custom_prompts:
