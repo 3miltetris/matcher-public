@@ -105,12 +105,14 @@ def _oauth_client_storage():
 
     Why this exists: FastMCP's OAuthProxy keeps that state IN MEMORY by default,
     and on Linux it also signs its JWTs with a salt generated fresh at process
-    start. matcher-mcp scales to zero when idle (--max-instances 2, no min), so
-    every cold start wipes both — the token claude.ai still holds then resolves to
-    nothing (`invalid_grant` on refresh), and claude.ai is forced to run the whole
-    Google login again. That is the "reconnect every time" symptom. A stable
-    signing key alone is NOT enough: the refresh token is only a reference into
-    this store, so the store has to survive the restart too.
+    start. matcher-mcp runs multiple instances (--min-instances 1 --max-instances 4)
+    with no session affinity, and every redeploy or instance recycle starts a fresh
+    process, so in-memory state is neither shared across instances nor guaranteed to
+    survive a restart — the token claude.ai still holds then resolves to nothing
+    (`invalid_grant` on refresh) on any instance that did not mint it, and claude.ai
+    is forced to run the whole Google login again. That is the "reconnect every
+    time" symptom. A stable signing key alone is NOT enough: the refresh token is
+    only a reference into this store, so the store has to survive the restart too.
 
     Firestore is serverless (ADC on Cloud Run, no always-on instance) and
     effectively free at this volume. Values are encrypted at rest with a Fernet
@@ -250,7 +252,26 @@ def _emit(result) -> str:
 
 
 def build_server():
+    import inspect
+
     from fastmcp import FastMCP
+
+    # stateless_http/json_response are load-bearing (see __main__): without them
+    # the server keeps per-session state in one instance's memory and drops
+    # requests under multi-instance parallel load. run() forwards them as
+    # **transport_kwargs into run_http_async, which declares them explicitly
+    # (verified on fastmcp 3.4.12) — but run() would silently swallow them if a
+    # fastmcp within the >=3.3,<4 pin stopped honoring them, reintroducing the
+    # dropped-request bug with no error at boot. Guard it the same way
+    # _build_auth guards its version-sensitive GoogleProvider kwargs: fail loud.
+    _http = getattr(FastMCP, 'run_http_async', None)
+    _params = set(inspect.signature(_http).parameters) if _http else set()
+    if not {'stateless_http', 'json_response'} <= _params:
+        raise RuntimeError(
+            'installed fastmcp does not expose stateless_http/json_response on '
+            'run_http_async; stateless transport cannot be guaranteed. Pin or '
+            'upgrade fastmcp and re-verify (see docs/matcher-in-claude.md §4).'
+        )
 
     gcs = _storage()
     embed_query = _make_embed_query()

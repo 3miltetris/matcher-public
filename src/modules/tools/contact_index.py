@@ -50,10 +50,13 @@ _META_COLS = ('company_key', 'company_name', 'website', 'industry', 'summary', '
 _SCORE_CHUNK = 10_000          # rows per float16 -> float32 matmul slice.
 # Kept small on purpose: each slice is a transient float32 copy (10k x 1536 x 4B
 # ~= 61 MB; at 50k it was ~307 MB). search_contacts fans out 8 threads and runs
-# under concurrency on one instance, so several of these slices are live at once
-# on top of the ~1 GB resident float16 index — at 50k that overran the 4 GiB
-# instance under parallel load (OOM, measured). 10k cuts the peak 5x for a
-# negligible matmul-throughput cost.
+# under concurrency on one instance, so several slices are live at once on top of
+# the resident float16 indexes of ALL prewarmed sources (~1.2 GB total across the
+# 14 sources' latest generation, measured; _prewarm_contact_index loads them all
+# at boot, so a multi-source query adds no resident cost). At 50k that overran the
+# old 4 GiB instance under parallel load (OOM, measured); at 10k on the current
+# 8 GiB instance, 11 concurrent searches peaked well under the limit (measured).
+# 10k cuts the per-slice peak 5x for a negligible matmul-throughput cost.
 # Bump when the build output changes shape or meaning. A manifest of an older
 # format is rebuilt even though its blobs are unchanged (2: dedup keyed on the
 # website host, plus a per-source hosts.json for cross-folder `also_in`).
