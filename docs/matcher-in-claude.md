@@ -132,7 +132,7 @@ gcloud run deploy matcher-mcp \
   --image us-central1-docker.pkg.dev/cc-matcher-v1/matcher/matcher-mcp:latest \
   --region us-central1 --project cc-matcher-v1 \
   --service-account matcher-mcp@cc-matcher-v1.iam.gserviceaccount.com \
-  --no-invoker-iam-check --max-instances 2 --memory 4Gi --cpu 2 \
+  --no-invoker-iam-check --min-instances 1 --max-instances 4 --concurrency 10 --memory 8Gi --cpu 2 \
   --set-secrets=OPENAI_API_KEY=openai-api-key:latest,GOOGLE_CLIENT_ID=mcp-google-client-id:latest,GOOGLE_CLIENT_SECRET=mcp-google-client-secret:latest,MCP_JWT_SIGNING_KEY=mcp-jwt-signing-key:latest,MCP_STORAGE_ENCRYPTION_KEY=mcp-storage-encryption-key:latest \
   --set-env-vars=MCP_BASE_URL=https://matcher-mcp-998055288572.us-central1.run.app
 ```
@@ -151,6 +151,22 @@ Two gotchas learned on the first deploy:
 - **Port:** the server binds `0.0.0.0:$PORT` via `run(..., host=..., port=...)` — FastMCP
   3.x ignores `FASTMCP_HOST/PORT`, so a container that only sets those env vars binds
   `127.0.0.1:8000` and fails the Cloud Run startup probe.
+- **Stateless transport + scaling flags are load-bearing (fixed 2026-12-03).** `main.py`
+  runs `server.run(..., stateless_http=True, json_response=True)`. In the default
+  *stateful* mode FastMCP mints an `Mcp-Session-Id` held in **one instance's memory**; with
+  >1 instance, **no session affinity** and scale-to-zero, a later request routed to the
+  other instance (or after an idle scaledown) gets a **404 "session not found"** and the
+  call is dropped. Measured: under 4–11 parallel `search_contacts` calls, a flood of ~0.1s
+  404s on `POST /mcp`, worse the more arrived at once; plus a confirmed **OOM** at the old
+  `--memory 4Gi` (the ~1 GB resident float16 contact index + transient float32 scoring
+  slices across concurrent calls — `_SCORE_CHUNK` in `contact_index.py` was cut 50k→10k to
+  shrink the slice 5×). The deploy flags above are part of the fix: `--concurrency 10`
+  (down from 80) bounds per-instance memory and spreads bursts; `--max-instances 4` is safe
+  only *because* stateless removes the cross-instance session hazard; `--min-instances 1`
+  keeps one instance warm so idle scaledown no longer wipes the session/index (the "signs
+  itself out every few minutes" symptom) and the first query skips the ~20s index prewarm.
+  `run()` forwards these as `**transport_kwargs` to `run_http_async`, which declares them —
+  verify with `inspect.signature` on any fastmcp bump, per the house rule in §4.
 
 ### 3b. Tier 2 setup (triggers) — ✅ DONE 2026-10-23
 

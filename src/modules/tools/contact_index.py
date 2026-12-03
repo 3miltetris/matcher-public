@@ -47,7 +47,13 @@ BUCKET = s.BUCKET
 CONTACTS_PREFIX = s._CONTACTS_PREFIX
 INDEX_PREFIX = 'data/contact-index/'
 _META_COLS = ('company_key', 'company_name', 'website', 'industry', 'summary', 'blob')
-_SCORE_CHUNK = 50_000          # rows per float16 -> float32 matmul slice
+_SCORE_CHUNK = 10_000          # rows per float16 -> float32 matmul slice.
+# Kept small on purpose: each slice is a transient float32 copy (10k x 1536 x 4B
+# ~= 61 MB; at 50k it was ~307 MB). search_contacts fans out 8 threads and runs
+# under concurrency on one instance, so several of these slices are live at once
+# on top of the ~1 GB resident float16 index — at 50k that overran the 4 GiB
+# instance under parallel load (OOM, measured). 10k cuts the peak 5x for a
+# negligible matmul-throughput cost.
 # Bump when the build output changes shape or meaning. A manifest of an older
 # format is rebuilt even though its blobs are unchanged (2: dedup keyed on the
 # website host, plus a per-source hosts.json for cross-folder `also_in`).

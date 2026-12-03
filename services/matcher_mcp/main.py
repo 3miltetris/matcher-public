@@ -7,7 +7,11 @@ produced without opening Streamlit. Tier 1 is READ-ONLY: no triggers (Tier 2),
 no writes (Tier 3), no admin operations.
 
 Design (see docs/spikes/mcp-connector.md for the researched answers):
-  • Transport: streamable HTTP, served at /mcp. Discovery via
+  • Transport: streamable HTTP, served at /mcp, run STATELESS
+    (stateless_http=True, json_response=True — see the __main__ block). No
+    Mcp-Session-Id, no per-instance session memory, so any Cloud Run instance can
+    serve any request; required because the service runs >1 instance with no
+    session affinity and scales to zero. Discovery via
     /.well-known/oauth-protected-resource (RFC 9728); DCR per RFC 7591.
   • Auth: FastMCP `GoogleProvider` bridges Google (no DCR) to Claude (expects
     DCR), runs the Google login and issues the server's own JWT. The BW&CO
@@ -643,5 +647,20 @@ if __name__ == '__main__':
     # transport_kwargs); it does NOT read FASTMCP_HOST/PORT here, so Cloud Run
     # needs them passed explicitly — bind 0.0.0.0:$PORT, not the 127.0.0.1:8000
     # default (which fails the Cloud Run startup probe).
+    #
+    # stateless_http=True is load-bearing, not a tuning knob. In the default
+    # (stateful) mode FastMCP mints an Mcp-Session-Id and holds that session's
+    # state in ONE instance's memory; matcher-mcp runs >1 instance with no
+    # session affinity and scales to zero, so a later request routed to the other
+    # instance (or after an idle scaledown) gets a 404 "session not found" and
+    # the search is dropped. That was the measured failure under parallel load (a
+    # flood of ~0.1s 404s on POST /mcp, worse the more calls arrived at once).
+    # Stateless removes the per-instance session entirely, so any instance can
+    # serve any request — the canonical Cloud Run MCP pattern. Safe here because
+    # every tool is a plain request/response function: nothing streams to the
+    # client, reports progress, samples, or elicits. json_response=True returns
+    # one JSON body instead of holding an SSE stream open per request (which would
+    # otherwise occupy a concurrency slot and race the 300s request timeout).
     server.run(transport='streamable-http', host='0.0.0.0',
-               port=int(os.environ.get('PORT', '8080')))
+               port=int(os.environ.get('PORT', '8080')),
+               stateless_http=True, json_response=True)
