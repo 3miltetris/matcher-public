@@ -38,8 +38,9 @@ Environment variables (injected by Cloud Run from Secret Manager):
 
 Config schema:
 {
-  "run_id":        "contact_import_2026-06-25_10-30-00_apollo",
+  "run_id":        "contact_import_2026-06-25_10-30-00_apollo",  // "daily" → stamped at runtime
   "source":        "apollo",
+  "input_mode":    "file",               // or "hubspot_qdc" (query HubSpot, below)
   "file_ext":      ".csv",
   "csv_blob_path": "contact-import-uploads/contact_import_2026-06-25_10-30-00_apollo.csv",
   "col_map": {
@@ -60,7 +61,16 @@ Config schema:
   "dedup_all_sources": false,            // true = dedup vs all of data/all-contacts/
   "pool":              null              // "prospects" = write into the prospect pool
                                          //   instead of a plain lead-source folder
+
+  // input_mode == "hubspot_qdc" additionally uses (and ignores csv_blob_path/col_map):
+  "qdc_values":            [...],        // deal quality_discovery_call_ values that qualify
+                                         //   (default src.modules.hubspot_qdc.DEFAULT_QDC_VALUES)
+  "max_companies_per_run": 50,           // backfill cap: research at most N new companies/run;
+                                         //   the overflow is NOT written and re-qualifies next run
+  "dry_run":               false         // true = report the qualifying set + cost estimate only
 }
+
+The hubspot_qdc mode reads env HUBSPOT_API_KEY in addition to OPENAI_API_KEY.
 
 `financial_research` is deliberately orthogonal to `profile_method`:
 profile_method answers "how is the matching summary built" (and only the
@@ -90,6 +100,7 @@ from google.cloud import storage
 from openai import OpenAI
 
 import src.modules.finance_research as fr
+import src.modules.hubspot_qdc as hq
 import src.modules.pools as pl
 import src.modules.tech_research as tr
 
@@ -685,15 +696,26 @@ def main(config_blob_path: str) -> None:
     config = json.loads(gcs.bucket(_BUCKET).blob(config_blob_path).download_as_text())
 
     run_id         = config['run_id']
+    # "daily" is the Cloud Scheduler sentinel (the hubspot_qdc daily run); stamp
+    # a real timestamped id so each day writes its own status file.
+    if run_id == 'daily':
+        run_id = f"contact_import_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_qdc"
     source         = config['source']
+    # "file" (default) stages a CSV; "hubspot_qdc" queries HubSpot for the
+    # companies that have had a positive quality discovery call.
+    input_mode     = config.get('input_mode', 'file')
     file_ext       = config.get('file_ext', '.csv')
-    csv_blob_path  = config['csv_blob_path']
-    col_map        = config['col_map']
+    csv_blob_path  = config.get('csv_blob_path')
+    col_map        = config.get('col_map') or {}
     profile_method = config.get('profile_method', 'scrape')
     research_model = config.get('research_model', 'gpt-5.6-terra')
     financial      = bool(config.get('financial_research', False))
     # Spend cap on unique companies researched (either focus). 0/None = no cap.
     max_research   = config.get('max_research_companies') or None
+    # hubspot_qdc backfill cap: research at most N new companies per run; the
+    # overflow is simply NOT written, so it re-qualifies next run (see below).
+    max_per_run    = config.get('max_companies_per_run') or None
+    dry_run        = bool(config.get('dry_run', False))
     dedup_all      = bool(config.get('dedup_all_sources', False))
     # Destination pool (src/modules/pools.py). None = a plain lead-source
     # folder, which is what every config written before pools existed means.
@@ -703,15 +725,24 @@ def main(config_blob_path: str) -> None:
 
     openai_key = _get_secret('openai-api-key')
 
-    # ── Step 1: Load file ──────────────────────────────────────────────────────
-    print(f'Loading input file from {csv_blob_path}…', flush=True)
-    raw_df = _load_file(gcs, csv_blob_path, file_ext)
-    print(f'  {len(raw_df):,} rows loaded', flush=True)
+    # ── Step 1+2: Source the rows (staged file, or query HubSpot) ───────────────
+    if input_mode == 'hubspot_qdc':
+        # Rows come straight from HubSpot already in the standard columns
+        # (newest qualifying deal first), so there is no file and no col_map.
+        values = config.get('qdc_values') or hq.DEFAULT_QDC_VALUES
+        print(f'Querying HubSpot for QDC companies {values}…', flush=True)
+        raw_df    = None
+        mapped_df = hq.qualifying_company_rows(
+            hq.HubSpotQdc(_get_secret('hubspot-api-key')), values
+        )
+    else:
+        print(f'Loading input file from {csv_blob_path}…', flush=True)
+        raw_df = _load_file(gcs, csv_blob_path, file_ext)
+        print(f'  {len(raw_df):,} rows loaded', flush=True)
+        mapped_df = _apply_col_map(raw_df, col_map)
 
-    # ── Step 2: Apply column mapping ───────────────────────────────────────────
-    mapped_df    = _apply_col_map(raw_df, col_map)
     rows_fetched = len(mapped_df)
-    print(f'  {rows_fetched:,} rows after column mapping and URL normalization', flush=True)
+    print(f'  {rows_fetched:,} rows after sourcing and URL normalization', flush=True)
 
     if mapped_df.empty:
         _write_status(gcs, run_id, {
@@ -745,6 +776,31 @@ def main(config_blob_path: str) -> None:
             'rows_scraped_ok': 0, 'rows_saved': 0, 'gcs_path': None, 'error': None,
         })
         print('All rows are duplicates — exiting.', flush=True)
+        return
+
+    # ── Backfill cap (hubspot_qdc) + dry run ───────────────────────────────────
+    # Research at most `max_per_run` NEW companies. Rows beyond the cap are NOT
+    # written, so they stay new and re-qualify on the next run — this is how the
+    # first-run backlog drains over several days. (Deliberately not the
+    # max_research spend cap, which write-blanks the overflow and would then
+    # dedup it away forever.)
+    net_new = rows_after_dedup
+    if max_per_run:
+        new_df = new_df.head(int(max_per_run)).reset_index(drop=True)
+
+    if dry_run:
+        n = len(new_df)
+        _write_status(gcs, run_id, {
+            'run_id': run_id, 'input_mode': input_mode, 'dry_run': True,
+            'rows_fetched': rows_fetched, 'rows_after_dedup': net_new,
+            'net_new': net_new, 'companies_to_research': n,
+            'est_cost_usd_low':  round(n * 0.75, 2),
+            'est_cost_usd_high': round(n * 2.50, 2),
+            'sample': new_df[['companyName', 'companyWebsite']].head(50).to_dict('records'),
+            'error': None,
+        })
+        print(f'Dry run: {net_new} net-new, would research {n} '
+              f'(est ${n * 0.75:,.0f}-${n * 2.50:,.0f}). Nothing written.', flush=True)
         return
 
     # ── Step 4: Build company profiles (scrape or Deep Research) ─────────────
