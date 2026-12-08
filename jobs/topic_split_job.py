@@ -43,6 +43,7 @@ import sys
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 
 import pandas as pd
 import tiktoken
@@ -188,7 +189,12 @@ def main(config_blob_path: str) -> None:
     print(f'Loading config from {config_blob_path}', flush=True)
     config = json.loads(gcs.bucket(_BUCKET).blob(config_blob_path).download_as_text())
 
+    # 'daily' is the Cloud Scheduler sentinel — a static trigger body can't carry
+    # a timestamp, so stamp one here (like sam-gov/deep-research daily) and the
+    # status file gets its own path per run instead of overwriting daily/.
     run_id      = config['run_id']
+    if run_id == 'daily':
+        run_id = f"topic_split_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
     want_folders = [str(f).strip('/') for f in (config.get('folders') or []) if str(f).strip('/')]
     model       = config.get('model', ts.DEFAULT_MODEL)
     workers     = max(1, min(_MAX_WORKERS, int(config.get('concurrency', _DEFAULT_WORKERS))))
