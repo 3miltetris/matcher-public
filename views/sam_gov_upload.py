@@ -24,6 +24,7 @@ from google.cloud import storage
 from src.modules.Embedding.text_embedder import TextProcessor
 from src.modules.GoogleBucketManager.bucket_manager import BucketManager
 import src.modules.anthropic_utils as au
+import src.modules.grant_utils as gu
 import src.modules.newsletter as nl
 import src.modules.sbir_ceilings as sc
 import src.modules.ui_common as uc
@@ -330,6 +331,14 @@ def _embed_and_save(
     titles    = out['title'].tolist()
     descs     = out['description'].tolist()
     summaries = _summarize_descriptions(titles, descs, anth_key)
+    # Data-completeness (Stage: topic split): keep the FULL description for an
+    # omnibus notice so the line-item splitter has the per-ask detail; a normal
+    # single-ask notice keeps its clean summary.
+    summaries = [
+        (descs[i] if gu.is_omnibus({'title': titles[i], 'grant_summary': descs[i]})
+         else s)
+        for i, s in enumerate(summaries)
+    ]
     out['grant_summary'] = summaries
 
     _THIN_PHRASES = ("don't have enough technical content", "not enough technical content", "i cannot summarize", "i'm unable to summarize")

@@ -27,6 +27,7 @@ from bs4 import BeautifulSoup
 from src.modules.Embedding.text_embedder import TextProcessor
 from src.modules.GoogleBucketManager.bucket_manager import BucketManager
 import src.modules.anthropic_utils as au
+import src.modules.grant_utils as gu
 import src.modules.newsletter as nl
 import src.modules.sbir_ceilings as sc
 
@@ -414,6 +415,19 @@ def embed_and_save(
 
     summaries = summarize_all(out['title'].tolist(), out['description'].tolist(),
                               anth_key, summary_progress)
+    # Data-completeness (Stage: topic split): an omnibus parent (NIH/NSF/USDA
+    # SBIR-STTR omnibus and the like) bundles many distinct institute topics. The
+    # 3-5 sentence summary would destroy the per-topic detail the line-item
+    # splitter needs, so keep the FULL description as grant_summary for those; a
+    # normal single-ask topic keeps its clean summary. The topic-split job (or a
+    # scheduled backfill) then splits the omnibus rows into per-ask vectors.
+    _titles = out['title'].tolist()
+    _descs  = out['description'].tolist()
+    summaries = [
+        (_descs[i] if gu.is_omnibus({'title': _titles[i], 'grant_summary': _descs[i]})
+         else s)
+        for i, s in enumerate(summaries)
+    ]
     out['grant_summary'] = summaries
 
     # Verified ceilings: Grants.gov's structured awardCeiling/awardFloor (captured

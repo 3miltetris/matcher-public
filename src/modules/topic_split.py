@@ -35,6 +35,7 @@ import re
 import numpy as np
 
 import src.modules.aspect_profile as ap
+import src.modules.grant_utils as gu
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -56,57 +57,14 @@ MAX_LINE_ITEMS = 25
 LINE_ITEM_MERGE_THRESHOLD = ap.ASPECT_MERGE_THRESHOLD
 
 # ── Omnibus gate ─────────────────────────────────────────────────────────────
-
-# Strong tokens that mark a bundle-of-asks solicitation rather than a single ask.
-_OMNIBUS_TOKENS = re.compile(
-    r'\b(omnibus|areas? of interest|research topics?|the following topics?'
-    r'|topics? of interest|interests? (?:in|include)|subtopics?'
-    r'|research areas?|program descriptions?)\b',
-    re.IGNORECASE,
-)
-# A line that reads like a bullet: a leading marker, a numbered/lettered item, or
-# a short "Topic N" / "AOI N" heading.
-_BULLET_LINE = re.compile(
-    r'^\s*(?:[-*•–●▪]|'      # bullet glyphs
-    r'\(?[0-9]{1,2}[.)]|'                                # 1.  2)  (3)
-    r'\(?[a-z][.)]|'                                     # a.  b)
-    r'(?:topic|aoi|area|interest)\s+[0-9a-z]+[:.\-])',   # Topic 3:  AOI 4.4
-    re.IGNORECASE,
-)
-
-# Below this the text is too short to plausibly bundle several distinct asks, so
-# splitting would only burn a Claude call to return one line item.
-_MIN_OMNIBUS_CHARS = 700
-_MIN_BULLETS       = 3
-
-
-def _topic_text(row) -> str:
-    """The full text to split — grant_summary, falling back to description."""
-    gs = ap._s(row.get('grant_summary') if hasattr(row, 'get') else None)
-    if gs:
-        return gs
-    return ap._s(row.get('description') if hasattr(row, 'get') else None)
-
-
-def _bullet_count(text: str) -> int:
-    return sum(1 for ln in text.splitlines() if _BULLET_LINE.match(ln))
-
-
-def is_omnibus(row) -> bool:
-    """True when a topic plausibly bundles several distinct fundable asks and is
-    therefore worth splitting. A pure cost pre-filter for the backfill — a false
-    positive just yields one line item, a false negative leaves the single-blob
-    behaviour. Fires on: several bullet-like lines, OR a long body, OR an explicit
-    omnibus/areas-of-interest token. Short single-ask topics are skipped."""
-    text = _topic_text(row)
-    if len(text) < _MIN_OMNIBUS_CHARS:
-        return False
-    title = ap._s(row.get('title') if hasattr(row, 'get') else None)
-    if _bullet_count(text) >= _MIN_BULLETS:
-        return True
-    if _OMNIBUS_TOKENS.search(text) or _OMNIBUS_TOKENS.search(title):
-        return True
-    return len(text) >= 2_500
+# The classifier lives in grant_utils (dependency-light, so the ingestion paths
+# that preserve full omnibus text can call it without the aspect_profile chain).
+# Re-exported here so `topic_split.is_omnibus` and the helper names stay stable.
+is_omnibus         = gu.is_omnibus
+_topic_text        = gu._topic_text
+_bullet_count      = gu._bullet_count
+_MIN_OMNIBUS_CHARS = gu._MIN_OMNIBUS_CHARS
+_MIN_BULLETS       = gu._MIN_BULLETS
 
 
 # ── Prompt ───────────────────────────────────────────────────────────────────

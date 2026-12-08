@@ -78,6 +78,7 @@ from google.cloud import storage
 from openai import OpenAI
 
 import src.modules.anthropic_utils as au
+import src.modules.grant_utils as gu
 import src.modules.newsletter as nl
 import src.modules.sbir_ceilings as sc
 
@@ -1662,6 +1663,18 @@ def main(config_blob_path: str) -> None:
         ))
         print('All rows had insufficient descriptions — exiting.', flush=True)
         return
+
+    # Data-completeness (Stage: topic split): keep the FULL description for an
+    # omnibus notice (a BAA/CSO with many areas of interest) so the line-item
+    # splitter has the per-ask detail; a normal single-ask notice keeps its clean
+    # summary. Covers both the embedded blob and the stored grant_summary below.
+    _titles = new_rows['title'].tolist()
+    _descs  = new_rows['description'].tolist()
+    summaries = [
+        (_descs[i] if gu.is_omnibus({'title': _titles[i], 'grant_summary': _descs[i]})
+         else s)
+        for i, s in enumerate(summaries)
+    ]
 
     # ── Step 5: Embed ──────────────────────────────────────────────────────────
     print(f'Generating embeddings for {rows_dedup:,} rows…', flush=True)

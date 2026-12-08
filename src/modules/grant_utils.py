@@ -281,6 +281,62 @@ def ensure_line_item_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# ── Omnibus detection (is this topic a bundle of distinct asks?) ─────────────
+#
+# An NIH omnibus topic, a whole institute's SBIR program, a DoD BAA with many
+# areas of interest — these bundle several distinct fundable asks into one
+# record. The line-item splitter (src/modules/topic_split.py) splits them so each
+# ask is embedded and matched on its own. This classifier is the cost pre-filter:
+# it decides which topics are worth a split call. A false positive just yields one
+# line item; a false negative leaves the single-blob behaviour. It lives here
+# (not in topic_split) so the ingestion paths that preserve full omnibus text can
+# call it without importing the heavy aspect_profile chain.
+
+_OMNIBUS_TOKENS = re.compile(
+    r'\b(omnibus|areas? of interest|research topics?|the following topics?'
+    r'|topics? of interest|interests? (?:in|include)|subtopics?'
+    r'|research areas?|program descriptions?)\b',
+    re.IGNORECASE,
+)
+_BULLET_LINE = re.compile(
+    r'^\s*(?:[-*•–●▪]|'
+    r'\(?[0-9]{1,2}[.)]|'
+    r'\(?[a-z][.)]|'
+    r'(?:topic|aoi|area|interest)\s+[0-9a-z]+[:.\-])',
+    re.IGNORECASE,
+)
+_MIN_OMNIBUS_CHARS = 700
+_MIN_BULLETS       = 3
+
+
+def _topic_text(row) -> str:
+    """The full text to classify/split — grant_summary, else description."""
+    gs = str(_row_get(row, 'grant_summary', '') or '').strip()
+    if gs:
+        return gs
+    return str(_row_get(row, 'description', '') or '').strip()
+
+
+def _bullet_count(text: str) -> int:
+    return sum(1 for ln in text.splitlines() if _BULLET_LINE.match(ln))
+
+
+def is_omnibus(row) -> bool:
+    """True when a topic plausibly bundles several distinct fundable asks and is
+    worth splitting into line items. Fires on several bullet-like lines, a long
+    body, or an explicit omnibus/areas-of-interest token; short single-ask topics
+    are skipped. Accepts a dict or a pandas row."""
+    text = _topic_text(row)
+    if len(text) < _MIN_OMNIBUS_CHARS:
+        return False
+    if _bullet_count(text) >= _MIN_BULLETS:
+        return True
+    title = str(_row_get(row, 'title', '') or '')
+    if _OMNIBUS_TOKENS.search(text) or _OMNIBUS_TOKENS.search(title):
+        return True
+    return len(text) >= 2_500
+
+
 def ensure_rolling_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Add any missing rolling-deadline column with its default, in place.
 
