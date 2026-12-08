@@ -307,6 +307,13 @@ _BULLET_LINE = re.compile(
 )
 _MIN_OMNIBUS_CHARS = 700
 _MIN_BULLETS       = 3
+# A genuine bulleted list of asks is the strongest signal, so it qualifies at a
+# lower floor than prose — but not so low that a tiny category table-of-contents
+# (e.g. the 442-char NCATS parent that just names its four areas) is split into
+# duplicates of the per-area topics that already exist as their own rows. Measured
+# against the live HHS store: 500 catches "NCATS: Rare Diseases and Unmet Needs"
+# (645 ch, 5 real bullet-asks) and excludes that 442-char parent.
+_BULLET_MIN_CHARS  = 500
 
 
 def _topic_text(row) -> str:
@@ -323,14 +330,16 @@ def _bullet_count(text: str) -> int:
 
 def is_omnibus(row) -> bool:
     """True when a topic plausibly bundles several distinct fundable asks and is
-    worth splitting into line items. Fires on several bullet-like lines, a long
-    body, or an explicit omnibus/areas-of-interest token; short single-ask topics
-    are skipped. Accepts a dict or a pandas row."""
+    worth splitting into line items. A genuine bulleted list (≥ `_MIN_BULLETS`
+    bullet-like lines over `_BULLET_MIN_CHARS`) qualifies; otherwise a longer body
+    with an omnibus/areas-of-interest token, or a very long body, does. Short
+    single-ask topics and tiny category indexes are skipped. Accepts a dict or a
+    pandas row."""
     text = _topic_text(row)
+    if _bullet_count(text) >= _MIN_BULLETS and len(text) >= _BULLET_MIN_CHARS:
+        return True
     if len(text) < _MIN_OMNIBUS_CHARS:
         return False
-    if _bullet_count(text) >= _MIN_BULLETS:
-        return True
     title = str(_row_get(row, 'title', '') or '')
     if _OMNIBUS_TOKENS.search(text) or _OMNIBUS_TOKENS.search(title):
         return True
