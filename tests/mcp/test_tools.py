@@ -499,17 +499,55 @@ def test_search_contacts_shared_hosts_never_merge_companies(storage):
     assert {r['company_name'] for r in out['results']} == {'Alpha', 'Beta'}
 
 
-def test_search_contacts_large_limit_fits_one_tool_result(storage):
+def test_search_contacts_large_limit_pages_and_exports(storage):
+    # 120 companies with FULL (~600-char) summaries — far more than fits one 20k
+    # tool result, so the export + cursor path kicks in.
     rows = [{'company_name': f'Co {i}', 'companyWebsite': f'https://co{i}.com',
-             'summary': 'lithium extraction ' * 60, 'embeddings': [1.0, i / 100]}
-            for i in range(40)]
+             'summary': 'lithium extraction ' * 60, 'embeddings': [1.0, i / 1000]}
+            for i in range(120)]
     put_parquet(storage, 'data/all-contacts/apollo/a.parquet', pd.DataFrame(rows))
+    emb = _fake_embedder([1.0, 0.0])
 
+    out = t_search.search_contacts(storage, emb, 'x', limit=100)
+    assert out['total'] == 100                               # top-100 of 120 kept
+    assert 0 < out['returned'] < 100                         # first page is a subset
+    assert out['next_cursor']                                # more pages to come
+    assert out['saved_to'].startswith('contact-search-exports/')  # full CSV written
+    assert len(json.dumps(out, default=str)) < 20_000        # page under _emit's cap
+    # full summaries are preserved on the rows (not shrunk to a 120-char floor)
+    assert all(len(r['summary']) >= 500 for r in out['results'])
+
+    # A page call reads the exported CSV: it must NOT re-embed or re-scan, so a
+    # raising embedder proves pagination is cost-free.
+    def boom(_text):
+        raise AssertionError('a cursor/page call must not re-embed or re-scan')
+
+    seen = [r['company_key'] for r in out['results']]
+    cursor, guard = out['next_cursor'], 0
+    while cursor:
+        guard += 1
+        assert guard < 60                                    # no infinite loop
+        pg = t_search.search_contacts(storage, boom, 'x', limit=100, cursor=cursor)
+        assert pg['saved_to'] == out['saved_to'] and pg['total'] == 100
+        assert len(json.dumps(pg, default=str)) < 20_000
+        seen += [r['company_key'] for r in pg['results']]
+        cursor = pg['next_cursor']
+
+    assert len(seen) == 100 == len(set(seen))                # every row once, no dupes
+
+    # A garbled cursor falls back to a fresh scan rather than erroring.
+    recovered = t_search.search_contacts(storage, emb, 'x', limit=100,
+                                         cursor='not-a-real-cursor')
+    assert recovered['total'] == 100
+
+
+def test_search_contacts_small_result_needs_no_export(storage):
+    put_parquet(storage, 'data/all-contacts/apollo/a.parquet', pd.DataFrame([
+        {'company_name': 'Solo', 'companyWebsite': 'https://solo.com',
+         'summary': 'imaging', 'embeddings': [1.0, 0.0]}]))
     out = t_search.search_contacts(storage, _fake_embedder([1.0, 0.0]), 'x', limit=25)
-    assert len(out['results']) == 25                         # nothing halved away
-    assert len(json.dumps(out, default=str)) < 20_000        # under main._emit's cap
-    assert t_search.search_contacts(storage, _fake_embedder([1.0, 0.0]), 'x',
-                                    limit=500)['results'].__len__() <= 50
+    assert out['total'] == 1 and out['returned'] == 1
+    assert out['next_cursor'] is None and out['saved_to'] == ''
 
 
 def test_contact_index_rebuilds_an_older_format(storage):

@@ -32,7 +32,11 @@ which tool to use for which job.
   companies whose summary fits a technology description (e.g. "autonomous
   underwater drones"). Returns one row per company with the folder it is in and a
   0-1 score. Use this when you have a capability in mind but not a name;
-  `search_companies` is for when you know the name.
+  `search_companies` is for when you know the name. For a large export (up to
+  `limit=500`), page through the returned `next_cursor` (same query each time
+  until it is null), collect the rows, and build an `.xlsx` from them — every row
+  carries the full summary, and the complete set is also saved as a CSV in the
+  bucket (`saved_to`).
 - **Write outreach for search results:** `write_contact_messages` — a custom
   message per company found by `search_contacts`. See **Custom messages** below;
   the same ask → example → confirm flow applies.

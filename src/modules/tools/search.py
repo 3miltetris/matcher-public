@@ -13,10 +13,13 @@ OpenAI key (text-embedding-ada-002, the model every stored vector was built with
 
 from __future__ import annotations
 
+import base64
 import io
 import json
+import secrets
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -466,11 +469,102 @@ def _index_task(gcs_client, folder: str, blobs: list, qvec, keep: int, bucket: s
     return cands, stale, any_rows
 
 
-_CONTACTS_MAX_LIMIT = 50
+# `limit` is the TOTAL number of top-ranked companies to export, not rows per
+# response — a large export is delivered as a full CSV in the bucket plus the rows
+# paged to the caller under the result cap (see search_contacts). No LLM cost, so
+# the ceiling is about export size, not spend.
+_CONTACTS_MAX_LIMIT = 500
 # Room the result rows may use inside the server's 20k-char tool-result cap
 # (main._emit halves the longest list when a result is over it — which is what
 # turned 25 requested rows into ~12). The rest is the envelope + coverage lists.
 _CONTACTS_RESULTS_CHARS = 16_500
+_EXPORT_PREFIX = 'contact-search-exports/'
+_SCORES_NOTE = ('Cosine scores are comparable only within a source, not across '
+                'sources (pools differ in density).')
+
+
+def _enc_export_cursor(path: str, offset: int) -> str:
+    """Opaque cursor carrying the export CSV's bucket path and the next 0-based
+    row offset, so a page call reads straight from that CSV with no re-scan."""
+    raw = json.dumps({'p': str(path), 'o': int(offset)}).encode('utf-8')
+    return base64.urlsafe_b64encode(raw).decode('ascii')
+
+
+def _dec_export_cursor(cursor) -> tuple[str, int]:
+    """(csv_path, offset) a cursor points at; ('', 0) for a missing/garbled cursor,
+    so a bad cursor falls back to a fresh scan rather than erroring the call."""
+    if not cursor:
+        return '', 0
+    try:
+        raw = base64.urlsafe_b64decode(str(cursor).encode('ascii'))
+        d = json.loads(raw)
+        return str(d.get('p', '') or ''), max(0, int(d.get('o', 0)))
+    except Exception:
+        return '', 0
+
+
+def _page_rows(rows: list[dict], offset: int,
+               char_budget: int = _CONTACTS_RESULTS_CHARS) -> tuple[list[dict], int]:
+    """Greedily take full rows from `offset` until one more would exceed
+    `char_budget`, always emitting at least one row. Returns (page, next_offset),
+    so every page stays under the 20k result envelope with full summaries."""
+    page, used, i = [], 0, max(0, int(offset))
+    while i < len(rows):
+        rlen = len(json.dumps(rows[i], default=str)) + 2
+        if page and used + rlen > char_budget:
+            break
+        page.append(rows[i])
+        used += rlen
+        i += 1
+    return page, i
+
+
+def _csv_to_rows(df: pd.DataFrame) -> list[dict]:
+    """Rebuild the result-row dicts from an export CSV (the inverse of
+    _save_export_csv), so a page served from the CSV is shaped exactly like a
+    first-call page."""
+    out = []
+    for _, r in df.iterrows():
+        ai = str(r.get('also_in', '') or '')
+        ai = '' if ai.lower() in ('nan', 'none') else ai
+        try:
+            score = round(float(r.get('score')), 3)
+        except (TypeError, ValueError):
+            score = 0.0
+        out.append({
+            'company_key': str(r.get('company_key', '') or ''),
+            'company_name': str(r.get('company_name', '') or ''),
+            'website': str(r.get('website', '') or ''),
+            'source': str(r.get('source', '') or ''),
+            'industry': str(r.get('industry', '') or ''),
+            'summary': '' if str(r.get('summary', '')).lower() == 'nan'
+                       else str(r.get('summary', '') or ''),
+            'score': score,
+            'also_in': [x for x in ai.split('|') if x],
+        })
+    return out
+
+
+def _save_export_csv(gcs_client, results: list[dict], bucket: str) -> str:
+    """Write the full ranked result set to a CSV in the bucket (the export record /
+    `saved_to`) and return its path. Full summaries are kept; `also_in` is
+    `|`-joined and split back by _csv_to_rows."""
+    run = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{secrets.token_hex(3)}"
+    path = f'{_EXPORT_PREFIX}{run}/results.csv'
+    df = pd.DataFrame([{
+        'rank': i + 1,
+        'company_key': r.get('company_key', ''),
+        'company_name': r.get('company_name', ''),
+        'website': r.get('website', ''),
+        'source': r.get('source', ''),
+        'industry': r.get('industry', ''),
+        'score': r.get('score', 0.0),
+        'also_in': '|'.join(r.get('also_in') or []),
+        'summary': r.get('summary', ''),
+    } for i, r in enumerate(results)])
+    gcs_client.bucket(bucket).blob(path).upload_from_string(
+        df.to_csv(index=False), content_type='text/csv')
+    return path
 
 
 def _fill_also_in(gcs_client, results: list[dict], seen_in: dict, bucket: str) -> None:
@@ -498,52 +592,12 @@ def _fill_also_in(gcs_client, results: list[dict], seen_in: dict, bucket: str) -
         c['also_in'] = sorted(folders - {c['source']})
 
 
-def _fit_summaries(results: list[dict]) -> None:
-    """Shrink summaries just enough that all rows fit in _CONTACTS_RESULTS_CHARS,
-    so a large `limit` returns every row with a shorter summary rather than half
-    the rows. Never below 120 chars, never above the stored 600."""
-    if not results:
-        return
-    overhead = sum(len(json.dumps({k: v for k, v in c.items() if k != 'summary'},
-                                  default=str)) + 16 for c in results)
-    per_row = (_CONTACTS_RESULTS_CHARS - overhead) // len(results)
-    cap = max(120, min(600, per_row))
-    for c in results:
-        c['summary'] = cm.cap_text(c.get('summary', ''), cap)
-
-
-def search_contacts(gcs_client, embed_query, query: str, *, source: str | None = None,
-                    limit: int = 10, bucket: str = BUCKET,
-                    max_workers: int = _CONTACTS_WORKERS,
-                    time_budget_s: float = _CONTACTS_BUDGET_S) -> dict:
-    """Semantically rank the companies in `data/all-contacts/` against a query by
-    the embedding of their company summary — the same embedding Bulk Matching
-    scores grants against, so a hit here is a company that would match a grant
-    worded like `query`.
-
-    Covers every contact folder: the lead sources (apollo, sba, …) AND the
-    clients/prospects pools. `source` restricts to one folder; omit for all.
-
-    The raw store is multi-GB (mostly vectors), far too much to download per
-    query, so each folder is scored from its prebuilt index (contact_index.py,
-    rebuilt nightly, cached in-process). Any blob imported since the last build
-    is scanned live, so nothing new is missed. Results are deduped to one row per
-    company, keyed on the website HOST (so 'ionX Technologies, Inc.' and 'IONX
-    TECHNOLOGIES INC' at ionxtechnologies.com are one company), with `also_in`
-    naming EVERY other folder holding that host — checked against each folder's
-    full host list, not just this query's hits, and across all folders even when
-    `source` narrows the search — so outreach never double-contacts a company.
-    `company_key` is a real stored key, so get_company / get_profile accept it.
-    `limit` is capped at 50; summaries shrink as `limit` grows so every requested
-    row fits in one tool result instead of the list being cut.
-
-    Everything runs under a wall-clock budget: if the budget runs out, it returns
-    what it has and names the unfinished folders in `sources_incomplete`.
-    Coverage is reported by folder NAME only — no row/contact counts are ever
-    exposed. `scores_note` warns that scores compare only within a source."""
-    limit = max(1, min(int(limit), _CONTACTS_MAX_LIMIT))
-    qvec = embed_query(query)
-    want = source.strip().strip('/') if source else None
+def _scan_contacts(gcs_client, qvec, want, limit, bucket, max_workers,
+                   time_budget_s) -> tuple[list[dict], list[str], list[str], list[str]]:
+    """The live scan: score every contact folder (index + live-stale merge),
+    dedup to one row per company, keep the top `limit`, attach `also_in`. Returns
+    (results, sources_searched, sources_no_embeddings, sources_incomplete). Full
+    summaries are kept (capped to 600 at read); the caller pages/exports them."""
     keep = max(2 * limit, 20)
 
     by_folder: dict[str, list] = {}
@@ -611,7 +665,8 @@ def search_contacts(gcs_client, embed_query, query: str, *, source: str | None =
 
     results = sorted(best.values(), key=lambda c: c['score'], reverse=True)[:limit]
     _fill_also_in(gcs_client, results, seen_in, bucket)
-    _fit_summaries(results)
+    # No _fit_summaries here: full summaries are kept for the export/paging path;
+    # a page that overflows is bounded by _page_rows, and the CSV holds everything.
 
     searched, no_emb, incomplete = [], [], []
     for folder in sorted(state):
@@ -623,13 +678,89 @@ def search_contacts(gcs_client, embed_query, query: str, *, source: str | None =
         else:
             no_emb.append(folder)
 
-    return {
-        'query': query,
-        'results': results,
-        'sources_searched': searched,
-        'sources_no_embeddings': no_emb,
-        'sources_incomplete': incomplete,
-        'complete': not incomplete,
-        'scores_note': 'Cosine scores are comparable only within a source, not '
-                       'across sources (pools differ in density).',
+    return results, searched, no_emb, incomplete
+
+
+def search_contacts(gcs_client, embed_query, query: str, *, source: str | None = None,
+                    limit: int = 10, bucket: str = BUCKET,
+                    max_workers: int = _CONTACTS_WORKERS,
+                    time_budget_s: float = _CONTACTS_BUDGET_S,
+                    cursor: str | None = None) -> dict:
+    """Semantically rank the companies in `data/all-contacts/` against a query by
+    the embedding of their company summary — the same embedding Bulk Matching
+    scores grants against, so a hit here is a company that would match a grant
+    worded like `query`.
+
+    Covers every contact folder: the lead sources (apollo, sba, …) AND the
+    clients/prospects pools. `source` restricts to one folder; omit for all.
+
+    The raw store is multi-GB (mostly vectors), far too much to download per
+    query, so each folder is scored from its prebuilt index (contact_index.py,
+    rebuilt nightly, cached in-process). Any blob imported since the last build
+    is scanned live, so nothing new is missed. Results are deduped to one row per
+    company, keyed on the website HOST (so 'ionX Technologies, Inc.' and 'IONX
+    TECHNOLOGIES INC' at ionxtechnologies.com are one company), with `also_in`
+    naming EVERY other folder holding that host — checked against each folder's
+    full host list, not just this query's hits, and across all folders even when
+    `source` narrows the search — so outreach never double-contacts a company.
+    `company_key` is a real stored key, so get_company / get_profile accept it.
+
+    `limit` is the TOTAL number of top-ranked companies to return (capped at 500).
+    When the whole set fits one tool result it comes back in `results` as before.
+    When it does not, the full ranked set (with FULL summaries) is written to a CSV
+    in the bucket (`saved_to`) and `results` holds the first page; pass the returned
+    `next_cursor` back with the SAME query to read the next page with no re-scan.
+    `total` is the full count, `returned` the page size. This is what makes an Excel
+    export possible: page through every row and build the spreadsheet from them.
+
+    Everything runs under a wall-clock budget: if the budget runs out, it returns
+    what it has and names the unfinished folders in `sources_incomplete`.
+    Coverage is reported by folder NAME only — no row/contact counts are ever
+    exposed. `scores_note` warns that scores compare only within a source."""
+    limit = max(1, min(int(limit), _CONTACTS_MAX_LIMIT))
+
+    # Page call: read the already-written export CSV and slice the next page —
+    # no scan, no embed. A missing/garbled cursor falls through to a fresh scan.
+    if cursor:
+        path, offset = _dec_export_cursor(cursor)
+        if path:
+            try:
+                data = gcs_client.bucket(bucket).blob(path).download_as_bytes()
+                rows = _csv_to_rows(pd.read_csv(io.BytesIO(data), dtype=str))
+                page, nxt = _page_rows(rows, offset)
+                more = nxt < len(rows)
+                return {
+                    'query': query, 'results': page, 'returned': len(page),
+                    'total': len(rows),
+                    'next_cursor': _enc_export_cursor(path, nxt) if more else None,
+                    'saved_to': path, 'complete': True,
+                    'sources_searched': [], 'sources_no_embeddings': [],
+                    'sources_incomplete': [], 'scores_note': _SCORES_NOTE,
+                }
+            except Exception:
+                pass  # expired/missing export → re-scan from the top below
+
+    want = source.strip().strip('/') if source else None
+    qvec = embed_query(query)
+    results, searched, no_emb, incomplete = _scan_contacts(
+        gcs_client, qvec, want, limit, bucket, max_workers, time_budget_s)
+
+    page, nxt = _page_rows(results, 0)
+    out = {
+        'query': query, 'results': page, 'returned': len(page),
+        'total': len(results), 'next_cursor': None, 'saved_to': '',
+        'sources_searched': searched, 'sources_no_embeddings': no_emb,
+        'sources_incomplete': incomplete, 'complete': not incomplete,
+        'scores_note': _SCORES_NOTE,
     }
+    if nxt < len(results):                      # more than one page → write export
+        try:
+            saved_to = _save_export_csv(gcs_client, results, bucket)
+            out['saved_to'] = saved_to
+            out['next_cursor'] = _enc_export_cursor(saved_to, nxt)
+        except Exception:
+            # Could not persist the export; return page 1 and say the rest is
+            # unavailable rather than silently dropping rows.
+            out['note'] = ('only the first page is available — the export CSV '
+                           'could not be written, so there is no cursor for the rest')
+    return out

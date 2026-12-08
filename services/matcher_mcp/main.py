@@ -364,7 +364,8 @@ def build_server():
         return _emit(r)
 
     @mcp.tool()
-    def search_contacts(query: str, source: str = '', limit: int = 10) -> str:
+    def search_contacts(query: str, source: str = '', limit: int = 10,
+                        cursor: str = '') -> str:
         """Semantically find companies in the contact store (all lead sources
         AND the clients/prospects pools) whose company summary best matches a
         natural-language `query` — e.g. 'autonomous underwater drones' or
@@ -372,15 +373,26 @@ def build_server():
         similarity, unlike search_companies which matches on the company NAME.
         Set `source` to one folder (e.g. 'apollo', 'clients') to narrow, or
         leave empty for all. Each result carries the company_key, the folder it
-        was found in, `also_in` naming any other folders it appears in, and a
-        0-1 relevance score. Coverage is reported by folder name in
-        `sources_searched` / `sources_no_embeddings` / `sources_incomplete`; if
-        `complete` is false, say which folders were not finished. Scores are
-        comparable only within one source. To write outreach messages for the
-        results, see write_contact_messages (ask the person first)."""
-        args = {'query': query, 'source': source, 'limit': limit}
+        was found in, `also_in` naming any other folders it appears in, a full
+        company summary, and a 0-1 relevance score. Coverage is reported by
+        folder name in `sources_searched` / `sources_no_embeddings` /
+        `sources_incomplete`; if `complete` is false, say which folders were not
+        finished. Scores are comparable only within one source.
+
+        `limit` is the TOTAL number of top companies to return (max 500). When
+        the whole set fits one response it comes back in `results`. For a larger
+        export it is written to a CSV in the bucket (`saved_to`) and `results`
+        holds the first page: `total` is the full count, and `next_cursor` (when
+        present) is passed back with the SAME query to fetch the next page with
+        no re-scan. TO BUILD AN EXCEL/SPREADSHEET: page through every row (call
+        again with the returned `cursor` until it is null), collect the rows,
+        then build the .xlsx — each row has the full summary. To write outreach
+        messages for the results, see write_contact_messages (ask first)."""
+        args = {'query': query, 'source': source, 'limit': limit,
+                'cursor': cursor}
         r = run_tool('search_contacts', lambda: t_search.search_contacts(
-            gcs, embed_query, query, source=(source or None), limit=limit), args)
+            gcs, embed_query, query, source=(source or None), limit=limit,
+            cursor=(cursor or None)), args)
         return _emit(r)
 
     @mcp.tool()
