@@ -46,6 +46,24 @@ CEILING_DEFAULTS: dict = {
     'ceiling_basis':      '',
 }
 
+# Line-item split columns (populated by `topic_split` at ingest and by the
+# topic-split backfill job). An omnibus topic is split into independently-embedded
+# line items stored FLAT in `line_item_embeddings`, mirroring the company-side
+# `aspect_embeddings` block; the single `embeddings` column is kept untouched as
+# the fallback for an un-split topic. Defaulted here so every reader is KeyError-
+# free before a parquet is backfilled. `n_line_items == 0` means "not split" and
+# every reader falls back to the single `embeddings` vector. `line_item_embeddings`
+# defaults to None (empty on read via `topic_split.unpack_line_item_embeddings`);
+# defaults only — no splitting here (that lives in `topic_split`), so this module
+# stays dependency-light for the job Dockerfiles that copy only grant_utils.
+LINE_ITEM_DEFAULTS: dict = {
+    'line_items':           '',
+    'line_item_labels':     '',
+    'requirements':         '',
+    'n_line_items':         0,
+    'line_item_embeddings': None,
+}
+
 # Stored `due_date`/`close_date` are a genuine mix of ISO and mm/dd/yyyy — the
 # same formats the Bulk Matching / Grant Search / matching-job parsers accept.
 _DATE_FORMATS = ('%Y-%m-%d', '%m/%d/%Y', '%Y/%m/%d', '%m-%d-%Y', '%b %d, %Y')
@@ -246,6 +264,23 @@ def add_record_kind(df: pd.DataFrame, default: str = 'solicitation') -> pd.DataF
     return df
 
 
+def ensure_line_item_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Add any missing line-item split column with its default, in place.
+
+    Same backfill pattern as `ensure_rolling_columns`/`ensure_ceiling_columns`, so
+    topic parquets written before the split columns existed (or not yet reached by
+    the topic-split job) load cleanly and every reader can reference them
+    unconditionally. No-op on an empty frame. Defaults only — no splitting here
+    (that lives in `src/modules/topic_split.py`).
+    """
+    if df.empty:
+        return df
+    for col, default in LINE_ITEM_DEFAULTS.items():
+        if col not in df.columns:
+            df[col] = default
+    return df
+
+
 def ensure_rolling_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Add any missing rolling-deadline column with its default, in place.
 
@@ -395,4 +430,5 @@ def normalize_grant_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     df = ensure_rolling_columns(df)
     df = ensure_ceiling_columns(df)
+    df = ensure_line_item_columns(df)
     return df

@@ -1,0 +1,27 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.topic_split_job.txt .
+RUN pip install --no-cache-dir -r requirements.topic_split_job.txt
+
+COPY jobs/topic_split_job.py jobs/topic_split_job.py
+
+# Shared streamlit-free modules. topic_split imports aspect_profile (which pulls
+# the research field lists from {finance,tech}_research and the store I/O from
+# BucketManager); the job also uses grant_utils (normalize + line-item columns),
+# gcs_write (generation-guarded write-back) and anthropic_utils (safe response read).
+COPY src/__init__.py src/__init__.py
+COPY src/modules/__init__.py src/modules/__init__.py
+COPY src/modules/topic_split.py src/modules/topic_split.py
+COPY src/modules/aspect_profile.py src/modules/aspect_profile.py
+COPY src/modules/grant_utils.py src/modules/grant_utils.py
+COPY src/modules/gcs_write.py src/modules/gcs_write.py
+COPY src/modules/anthropic_utils.py src/modules/anthropic_utils.py
+COPY src/modules/finance_research.py src/modules/finance_research.py
+COPY src/modules/tech_research.py src/modules/tech_research.py
+COPY src/modules/GoogleBucketManager/bucket_manager.py src/modules/GoogleBucketManager/bucket_manager.py
+
+ENV PYTHONPATH=/app
+
+ENTRYPOINT ["python", "jobs/topic_split_job.py"]
