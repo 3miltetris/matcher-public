@@ -1317,7 +1317,10 @@ def unpack_embeddings(row, dtype=np.float32, col: str = 'aspect_embeddings') -> 
     dim = dim if dim > 0 else EMBED_DIM
 
     flat = row.get(col)
-    if flat is None:
+    # None, or a scalar NaN/float — the latter is what a missing cell reads as
+    # when a frame mixes rows that carry the block with rows that don't (e.g. a
+    # topic parquet part-way through the line-item backfill). Either means "none".
+    if flat is None or isinstance(flat, float):
         return np.zeros((0, dim), dtype=dtype)
     arr = np.asarray(list(flat), dtype=dtype)
     if arr.size < dim or arr.size % dim:

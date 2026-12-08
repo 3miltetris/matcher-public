@@ -1002,7 +1002,10 @@ else:
         # failure path reports and falls through to the results section.
         try:
             with st.spinner('Preparing topic vectors…'):
-                topic_matrix, topic_meta = am.stack_topic_embeddings(filtered)
+                # Line-item-aware: a split omnibus topic contributes its per-ask
+                # vectors (matched best-of), an un-split topic its single blob.
+                topic_matrix, topic_meta, topic_group, li_labels, li_texts = (
+                    am.stack_topic_line_items(filtered))
 
             if topic_matrix.shape[0] == 0:
                 st.error('None of the filtered topics carry a usable embedding.')
@@ -1018,6 +1021,8 @@ else:
                     units, topic_matrix, topic_meta,
                     float(threshold), int(min_hits), int(top_k),
                     lambda frac, text: prog.progress(frac, text=text),
+                    topic_group=topic_group, line_item_labels=li_labels,
+                    line_item_texts=li_texts,
                 )
                 prog.empty()
                 del topic_matrix

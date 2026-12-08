@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from src.modules import aspect_profile as ap, grant_utils as gu
+from src.modules import aspect_matching as am, aspect_profile as ap, grant_utils as gu
 from src.modules.tools import _common as cm
 
 BUCKET = 'cc-matcher-bucket-jeg-v1'
@@ -88,17 +88,25 @@ def _first_str(row, *cols) -> str:
     return ''
 
 
-def _cosine_top(query_vec, mat: np.ndarray, rows: list[int], limit: int):
-    """Top `limit` (row_position, score) by cosine against `query_vec`."""
+def _cosine_scores(query_vec, mat: np.ndarray) -> np.ndarray:
+    """All cosine scores of `query_vec` against each row of `mat` — (n,). Empty
+    when the matrix is empty or the query dim doesn't match."""
     if mat.shape[0] == 0:
-        return []
+        return np.zeros(0, dtype=np.float32)
     q = np.asarray(query_vec, dtype=np.float32)
     if q.shape[0] != mat.shape[1]:
-        return []
+        return np.zeros(0, dtype=np.float32)
     qn = q / (np.linalg.norm(q) or 1.0)
     norms = np.linalg.norm(mat, axis=1)
     norms[norms == 0] = 1.0
-    scores = (mat @ qn) / norms
+    return (mat @ qn) / norms
+
+
+def _cosine_top(query_vec, mat: np.ndarray, rows: list[int], limit: int):
+    """Top `limit` (row_position, score) by cosine against `query_vec`."""
+    scores = _cosine_scores(query_vec, mat)
+    if scores.size == 0:
+        return []
     order = np.argsort(scores)[::-1][:max(1, int(limit))]
     return [(rows[i], float(scores[i])) for i in order]
 
@@ -190,9 +198,27 @@ def search_grants(gcs_client, embed_query, query: str, *, agency: str | None = N
         if df.empty or 'embeddings' not in df.columns:
             continue
         scored += len(df)
-        mat, rowpos = _matrix(list(df['embeddings']))
-        for pos, score in _cosine_top(qvec, mat, rowpos, keep_per_folder):
-            r = df.iloc[pos]
+        # Line-item-aware: a split omnibus topic is ranked on the BEST of its
+        # distinct asks (not its averaged whole-topic blob), and the winning ask
+        # is reported in `matched_line_item` so the caller sees which specific
+        # part of a bundled NIH/BAA topic their query hit. Un-split topics rank on
+        # their single vector exactly as before.
+        li_mat, tmeta, group, labels, _texts = am.stack_topic_line_items(df)
+        li_scores = _cosine_scores(qvec, li_mat)
+        if li_scores.size == 0:
+            del df
+            continue
+        seg = (np.concatenate(([0], np.flatnonzero(np.diff(group)) + 1))
+               if group.size else np.zeros(0, dtype=np.int64))
+        topic_best = np.maximum.reduceat(li_scores, seg) if seg.size else li_scores
+        order = np.argsort(topic_best)[::-1][:keep_per_folder]
+        for ti in order:
+            ti = int(ti)
+            r  = tmeta.iloc[ti]
+            s  = int(seg[ti]) if seg.size else ti
+            e  = int(seg[ti + 1]) if (seg.size and ti + 1 < seg.size) else li_mat.shape[0]
+            wcol = s + int(np.argmax(li_scores[s:e])) if e > s else s
+            matched = labels[wcol] if wcol < len(labels) else ''
             candidates.append({
                 'topic_number': str(r.get('topic_number', '') or ''),
                 'title': cm.cap_text(r.get('title'), 300),
@@ -202,16 +228,20 @@ def search_grants(gcs_client, embed_query, query: str, *, agency: str | None = N
                 'due_date': gu.clean_date_display(
                     r.get('due_date', '') or r.get('close_date', '')),
                 'status': gu.topic_open_status(r),
+                # The specific ask within the topic that matched, and how many
+                # the topic was split into (0 = not split, ranked on the blob).
+                'matched_line_item': matched,
+                'n_line_items': int(e - s) if matched else 0,
                 'grant_summary': cm.cap_text(r.get('grant_summary'), 800),
                 'award_ceiling_num': _num(r.get('award_ceiling_num')),
                 'phase1_ceiling_num': _num(r.get('phase1_ceiling_num')),
                 'phase2_ceiling_num': _num(r.get('phase2_ceiling_num')),
                 'ceiling_source': str(r.get('ceiling_source', '') or ''),
                 'source': cm.cap_text(r.get('source'), 300),
-                'score': round(float(score), 3),
+                'score': round(float(topic_best[ti]), 3),
                 '_key': _dedup_key(r),
             })
-        del df, mat
+        del df, li_mat
 
     # Collapse cross-folder duplicates: keep the best-scoring copy, record the
     # other folders/agencies it was listed under.

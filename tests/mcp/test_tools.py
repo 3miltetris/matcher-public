@@ -309,6 +309,34 @@ def test_search_grants_empty_agency_streams_all(storage):
     assert out['results'][0]['topic_number'] == 'B'       # best cosine first
 
 
+def test_search_grants_matches_a_split_topics_best_line_item(storage):
+    # An omnibus topic whose averaged BLOB is orthogonal to the query, but one of
+    # whose line items matches — the split surfaces it and names the ask.
+    from src.modules import topic_split as ts
+    base = {'topic_number': 'OMNI', 'title': 'Omnibus', 'agency': 'NCATS',
+            'broad_agency': 'HHS', 'grant_summary': 'bundled', 'due_date': '2030-01-01',
+            'embeddings': [0.0, 0.0, 1.0]}                 # blob orthogonal to query
+    base.update(ts.build_topic_line_item_fields(
+        [{'label': 'Target ID platforms', 'text': 'identify targets', 'keywords': 'k'},
+         {'label': 'Bioengineering', 'text': 'materials', 'keywords': 'k'}],
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], ['Phase I ceiling']))
+    plain = {'topic_number': 'PLAIN', 'title': 'Single', 'agency': 'NCATS',
+             'broad_agency': 'HHS', 'grant_summary': 'one ask', 'due_date': '2030-01-01',
+             'embeddings': [1.0, 0.0, 0.0]}
+    put_parquet(storage, 'data/all-topics/processed/HHS/t.parquet',
+                pd.DataFrame([base, plain]))
+
+    out = t_search.search_grants(storage, _fake_embedder([1.0, 0.0, 0.0]),
+                                 'target identification platforms', limit=10)
+    by = {r['topic_number']: r for r in out['results']}
+    assert round(by['OMNI']['score'], 3) == 1.0             # matched via line item A
+    assert by['OMNI']['matched_line_item'] == 'Target ID platforms'
+    assert by['OMNI']['n_line_items'] == 2
+    # the un-split topic also matches, with no ask attribution
+    assert by['PLAIN']['matched_line_item'] == ''
+    assert by['PLAIN']['n_line_items'] == 0
+
+
 def test_search_resumes(storage):
     res = pd.DataFrame([
         {'firstName': 'Ada', 'lastName': 'Lovelace', 'company': 'Acme',

@@ -34,6 +34,7 @@ from openai import AsyncOpenAI
 
 # ── src modules are on the path because the Dockerfile sets PYTHONPATH ────────
 import src.modules.anthropic_utils as au
+import src.modules.aspect_matching as am
 import src.modules.gcs_write as gw
 from src.modules.email_generator import (
     async_generate_subject_line, async_josiah_copy, async_custom_prompt, clean_agency,
@@ -490,19 +491,30 @@ def main(config_blob_path: str) -> None:
             raise RuntimeError('No topics remain after applying topic filters.')
         print(f'  {len(topics_df):,} topics after filtering', flush=True)
 
-    grant_embeddings = np.stack(topics_df['embeddings'].values).astype(np.float32)
-    topics_df        = topics_df.drop(columns=['embeddings'])
+    # Line-item-aware topic matrix (Stage: topic split). A split omnibus topic
+    # contributes one vector PER distinct ask; an un-split topic its single blob.
+    # Each contact is then scored on the BEST ask of each topic (max-reduce over
+    # the topic's contiguous line-item group), so a company matching one ask of a
+    # bundled NIH/BAA topic surfaces instead of being averaged away. With no
+    # splits in the store this is exactly the old one-vector-per-topic behaviour.
+    grant_embeddings, topic_meta, grant_group, grant_line_labels, _li_texts = (
+        am.stack_topic_line_items(topics_df))
+    grant_embeddings = grant_embeddings.astype(np.float32)
+    grant_seg_starts = (
+        np.concatenate(([0], np.flatnonzero(np.diff(grant_group)) + 1))
+        if grant_group.size else np.zeros(0, dtype=np.int64))
 
     grant_cols = ['topic_number', 'title', 'agency', 'broad_agency', 'record_kind',
                   'due_date', 'is_rolling', 'last_verified_active', 'verify_status',
                   'funding_amount', 'phase1_ceiling_num', 'phase2_ceiling_num',
                   'award_ceiling_num', 'ceiling_source', 'grant_summary', 'source']
-    grant_meta = topics_df[[c for c in grant_cols if c in topics_df.columns]].reset_index(drop=True)
+    grant_meta = topic_meta[[c for c in grant_cols if c in topic_meta.columns]].reset_index(drop=True)
     if 'source' in grant_meta.columns:
         grant_meta = grant_meta.rename(columns={'source': 'grant_source'})
-    del topics_df
+    del topics_df, topic_meta
     gc.collect()
-    print(f'  {len(grant_meta):,} topics loaded', flush=True)
+    n_li = int(grant_embeddings.shape[0])
+    print(f'  {len(grant_meta):,} topics loaded ({n_li:,} line-item vectors)', flush=True)
 
     # ── List contact blobs ─────────────────────────────────────────────────
     print('Listing contact files…', flush=True)
@@ -531,8 +543,14 @@ def main(config_blob_path: str) -> None:
         for chunk_start in range(0, len(df), _SCORE_CHUNK):
             chunk            = df.iloc[chunk_start : chunk_start + _SCORE_CHUNK]
             chunk_embeddings = np.stack(chunk['embeddings'].values).astype(np.float32)
-            scores           = np.dot(chunk_embeddings, grant_embeddings.T)
+            li_scores        = np.dot(chunk_embeddings, grant_embeddings.T)  # (chunk, M)
             del chunk_embeddings
+            # Best ask per topic: max over each topic's contiguous line-item group
+            # → (chunk, T). `li_scores` is kept to attribute the winning ask below.
+            if grant_seg_starts.size and li_scores.shape[1]:
+                scores = np.maximum.reduceat(li_scores, grant_seg_starts, axis=1)
+            else:
+                scores = li_scores
 
             for ci in range(len(chunk)):
                 contact_scores = scores[ci]
@@ -542,7 +560,15 @@ def main(config_blob_path: str) -> None:
                 top_indices = above[np.argsort(contact_scores[above])[::-1][:top_k]]
                 contact_row = chunk.iloc[ci]
                 for gi in top_indices:
+                    # Which distinct ask of this topic the contact matched on.
+                    s = int(grant_seg_starts[gi]) if grant_seg_starts.size else int(gi)
+                    e = (int(grant_seg_starts[gi + 1]) if gi + 1 < grant_seg_starts.size
+                         else grant_embeddings.shape[0])
+                    wcol = s + int(np.argmax(li_scores[ci, s:e])) if e > s else s
+                    matched_ask = (grant_line_labels[wcol]
+                                   if wcol < len(grant_line_labels) else '')
                     row = {
+                        'matched_line_item': matched_ask,
                         'companyName':     str(contact_row.get('companyName', '') or contact_row.get('company_name', '') or ''),
                         'companyWebsite':  str(contact_row.get('companyWebsite', '') or ''),
                         'firstName':       str(contact_row.get('firstName',      '') or ''),
@@ -574,7 +600,7 @@ def main(config_blob_path: str) -> None:
                     total_saved  += saved
                     match_buffer  = match_buffer[_SEGMENT_SIZE:]
 
-            del scores
+            del scores, li_scores
 
         del df
         gc.collect()

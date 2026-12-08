@@ -89,7 +89,7 @@ DISPLAY_FIRST = [
     'client', 'pool', 'market', 'market_kind', 'market_tier', 'aspect_label', 'aspect_score',
     'aspects_hit', 'aspects_total',
     'llm_score', 'llm_samples', 'llm_rationale', 'record_kind', 'topic_number', 'title',
-    'agency', 'broad_agency', 'is_rolling', 'source',
+    'line_item_label', 'agency', 'broad_agency', 'is_rolling', 'source',
 ]
 
 
@@ -116,6 +116,77 @@ def stack_topic_embeddings(df: pd.DataFrame) -> tuple[np.ndarray, pd.DataFrame]:
         return np.zeros((0, ap.EMBED_DIM), dtype=np.float32), df.iloc[0:0]
     meta = df.loc[keep].drop(columns=['embeddings'], errors='ignore').reset_index(drop=True)
     return np.vstack(vecs), meta
+
+
+def stack_topic_line_items(
+    df: pd.DataFrame,
+) -> tuple[np.ndarray, pd.DataFrame, np.ndarray, list[str], list[str]]:
+    """Expand topics into their line-item vectors for best-of-per-topic matching.
+
+    Returns (li_matrix (M, dim) float32, topic_meta (T rows), group (M,) int,
+    labels [M], texts [M]). A SPLIT topic (n_line_items > 0 with a valid
+    line_item_embeddings block) contributes its line-item vectors — so it is
+    matched on the BEST of its distinct asks and the single blurry whole-topic
+    blob is bypassed. An UN-split topic contributes its single `embeddings`
+    vector (one group member, empty label/text). Topics with no usable vector
+    are dropped. `group[m]` is the index into `topic_meta` of the topic that
+    line-item row m belongs to; rows are grouped contiguously by topic, which is
+    what lets match_units reduce with np.maximum.reduceat. `texts[m]` is the
+    winning ask's "label: text", fed to the re-ranker in place of the omnibus
+    summary so re-ranking stays on the specific ask.
+
+    The topic-side mirror of the per-aspect company vectors: both sides are
+    ada-002 (dim ap.EMBED_DIM), so a line-item vector and an aspect vector are
+    directly dot-comparable with no projection."""
+    import src.modules.topic_split as ts
+
+    # Infer the embedding dim from the blob vectors (modal length), as the legacy
+    # _matrix did — ada-002's 1536 in production, but a test fixture may use a
+    # small dim. Line-item and blob vectors must share it.
+    lengths: dict[int, int] = {}
+    if 'embeddings' in df.columns:
+        for emb in df['embeddings']:
+            if isinstance(emb, (list, np.ndarray)) and len(emb):
+                lengths[len(emb)] = lengths.get(len(emb), 0) + 1
+    dim = max(lengths, key=lengths.get) if lengths else ap.EMBED_DIM
+
+    vecs: list[np.ndarray] = []
+    groups: list[int] = []
+    labels: list[str] = []
+    texts: list[str] = []
+    keep: list = []
+    t = 0
+    for idx, row in df.iterrows():
+        li_mat = ts.unpack_line_item_embeddings(row)
+        if li_mat.shape[0] > 0 and li_mat.shape[1] == dim:
+            lis = ts.topic_line_items(row)
+            for j in range(li_mat.shape[0]):
+                vecs.append(li_mat[j].astype(np.float32))
+                groups.append(t)
+                lab = ap._s(lis[j].get('label')) if j < len(lis) else ''
+                txt = (f'{lab}: {ap._s(lis[j].get("text"))}'.strip(': ').strip()
+                       if j < len(lis) else '')
+                labels.append(lab)
+                texts.append(txt)
+            keep.append(idx)
+            t += 1
+            continue
+        emb = row.get('embeddings')
+        if isinstance(emb, (list, np.ndarray)) and len(emb) == dim:
+            vecs.append(np.asarray(emb, dtype=np.float32))
+            groups.append(t)
+            labels.append('')
+            texts.append('')
+            keep.append(idx)
+            t += 1
+
+    if not vecs:
+        return (np.zeros((0, dim), dtype=np.float32), df.iloc[0:0],
+                np.zeros(0, dtype=np.int64), [], [])
+    meta = (df.loc[keep]
+              .drop(columns=['embeddings', 'line_item_embeddings'], errors='ignore')
+              .reset_index(drop=True))
+    return (np.vstack(vecs), meta, np.asarray(groups, dtype=np.int64), labels, texts)
 
 
 def unit_markets(prof, kinds: list[str]) -> list[tuple[str, dict, int]]:
@@ -209,6 +280,10 @@ def match_units(
     min_hits: int,
     top_k: int,
     progress=None,
+    *,
+    topic_group=None,
+    line_item_labels=None,
+    line_item_texts=None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Candidate (unit, topic) rows: a topic qualifies for a unit when at least
     `min_hits` of the unit's *aspect* vectors clear `threshold`; the top `top_k`
@@ -222,6 +297,17 @@ def match_units(
     one score between two different framings of the same (client, topic, aspect)
     pair — written from whichever framing happened to come first.
 
+    **Line-item split (Stage: topic split).** When `topic_group` is given,
+    `topic_matrix` is the line-item-expanded matrix from stack_topic_line_items:
+    M rows (one per line item, or one per un-split topic), `topic_group[m]` the
+    index of the topic row m belongs to (rows grouped contiguously by topic), and
+    `topic_meta` the T topic rows. A topic is scored on the BEST of its line items
+    (max-reduce over its group), so a company matching ONE ask of an omnibus topic
+    surfaces instead of being averaged away. The winning ask's label is attributed
+    on `line_item_label` and its text is fed to the re-ranker. When `topic_group`
+    is None this is the pre-split behaviour exactly — `topic_matrix` is (T, dim),
+    one vector per topic, no reduce.
+
     `progress`, when given, is called as progress(fraction, text) per unit."""
     meta_cols = [c for c in TOPIC_COLS if c in topic_meta.columns]
     # Materialised once — .iloc[ti] per candidate builds a Series per row and
@@ -230,6 +316,18 @@ def match_units(
     rows: list[dict] = []
     skipped: list[str] = []
     total = len(plan)
+
+    # Line-item reduce setup. `seg_starts` are the first column of each topic's
+    # contiguous line-item group — np.maximum.reduceat over them collapses the
+    # (n_vectors, M) raw scores to (n_vectors, T) best-per-topic in one call.
+    split_mode = topic_group is not None
+    li_labels = list(line_item_labels or [])
+    li_texts  = list(line_item_texts or [])
+    seg_starts = np.zeros(0, dtype=np.int64)
+    if split_mode:
+        group = np.asarray(topic_group, dtype=np.int64)
+        if group.size:
+            seg_starts = np.concatenate(([0], np.flatnonzero(np.diff(group)) + 1))
 
     # A client appears once per market, so unpack its stored vectors once.
     aspect_cache: dict[str, tuple] = {}
@@ -298,7 +396,12 @@ def match_units(
                 )
                 continue
 
-        scores  = unit_matrix @ topic_matrix.T     # (n_vectors, T)
+        raw = unit_matrix @ topic_matrix.T         # (n_vectors, M)
+        if split_mode and raw.shape[1]:
+            # best line item per topic: max over each topic's contiguous group
+            scores = np.maximum.reduceat(raw, seg_starts, axis=1)  # (n_vectors, T)
+        else:
+            scores = raw                           # (n_vectors, T), one vec/topic
         best_i  = scores.argmax(axis=0)
         best    = scores.max(axis=0)
         cleared = scores >= threshold
@@ -331,6 +434,17 @@ def match_units(
         for ti in order:
             ai     = int(best_i[ti])
             aspect = unit_aspects[ai]
+            # Which line item of this topic the winning aspect actually matched —
+            # the specific ask, attributed on the row and fed to the re-ranker so
+            # a split omnibus topic is never re-scored against its whole blurb.
+            li_label = li_text = ''
+            if split_mode:
+                s = int(seg_starts[ti])
+                e = int(seg_starts[ti + 1]) if ti + 1 < seg_starts.size else topic_matrix.shape[0]
+                if e > s:
+                    wcol = s + int(np.argmax(raw[ai, s:e]))
+                    li_label = li_labels[wcol] if wcol < len(li_labels) else ''
+                    li_text  = li_texts[wcol] if wcol < len(li_texts) else ''
             row = {
                 'client':           client,
                 # Which pool the profile came from (aspect_profile.load_profiles
@@ -345,6 +459,7 @@ def match_units(
                 'market_rationale': str(market.get('rationale') or '') if market else '',
                 'aspect_label':     aspect.get('label', ''),
                 'aspect_kind':      aspect.get('kind', ''),
+                'line_item_label':  li_label,
                 'aspect_score':     round(float(best[ti]), 4),
                 'aspects_hit':      int(hits[ti]),
                 'aspects_total':    n_aspect_vecs or len(unit_aspects),
@@ -354,6 +469,7 @@ def match_units(
                 }),
                 '_company_key':     prof['company_key'],
                 '_aspect_text':     aspect.get('text', ''),
+                '_line_item_text':  li_text,
                 '_linked_aspects':  linked_text,
                 '_profile_summary': prof['profile_summary'],
             }
@@ -441,6 +557,25 @@ def _notice_descriptor(row: dict) -> str:
     return ('Notice classification (' + '; '.join(parts) + ')\n') if parts else ''
 
 
+def _topic_block(row: dict) -> str:
+    """The 'Grant topic' block shown to the re-ranker. For a split omnibus topic
+    the WINNING line item (the specific ask the match was on) is the description,
+    not the whole-topic blurb — re-ranking against the full omnibus text would
+    re-introduce the exact blur the split removes. Falls back to grant_summary for
+    an un-split topic. The line-item text also changes the re-rank cache key, so a
+    different ask of the same topic is scored and cached independently."""
+    ask  = str(row.get('line_item_label') or '')
+    text = str(row.get('_line_item_text') or '')
+    desc = text or str(row.get('grant_summary') or '')
+    return (
+        f"Grant topic: {row.get('title', '')}\n"
+        + (f"Specific ask within this topic: {ask}\n" if ask else '')
+        + f"Agency: {row.get('agency', '') or row.get('broad_agency', '')}\n"
+        + f"{_notice_descriptor(row)}"
+        + f"Topic description:\n{desc[:6000]}"
+    )
+
+
 def rerank_user_message(row: dict) -> str:
     if row.get('market_kind') == ROW_UNEXPLORED:
         subtitle = str(row.get('market_subtitle') or '')
@@ -454,20 +589,14 @@ def rerank_user_message(row: dict) -> str:
             f"{str(row.get('market_rationale') or 'not stated')[:800]}\n\n"
             f"Capabilities the company demonstrably has today:\n"
             f"{str(row.get('_linked_aspects') or '(none recorded)')[:3000]}\n\n"
-            f"Grant topic: {row.get('title', '')}\n"
-            f"Agency: {row.get('agency', '') or row.get('broad_agency', '')}\n"
-            f"{_notice_descriptor(row)}"
-            f"Topic description:\n{str(row.get('grant_summary') or '')[:6000]}"
+            f"{_topic_block(row)}"
         )
     return (
         f"Company: {row.get('client', '')}\n"
         f"Company profile: {str(row.get('_profile_summary') or '')[:1500]}\n\n"
         f"Matched capability — {row.get('aspect_label', '')}:\n"
         f"{str(row.get('_aspect_text') or '')[:2000]}\n\n"
-        f"Grant topic: {row.get('title', '')}\n"
-        f"Agency: {row.get('agency', '') or row.get('broad_agency', '')}\n"
-        f"{_notice_descriptor(row)}"
-        f"Topic description:\n{str(row.get('grant_summary') or '')[:6000]}"
+        f"{_topic_block(row)}"
     )
 
 
@@ -569,7 +698,7 @@ async def rerank_async(
 
 
 def rerank_groups(candidates: pd.DataFrame) -> list[list[int]]:
-    """Row indices grouped by (client, topic, matched aspect, market kind).
+    """Row indices grouped by (client, topic, matched aspect, line item, market kind).
 
     In market mode the same aspect can win the same topic under two markets.
     The re-rank prompt carries no market context, so those rows would get
@@ -577,7 +706,13 @@ def rerank_groups(candidates: pd.DataFrame) -> list[list[int]]:
 
     The kind IS part of the key: confirmed and unexplored rows are scored by
     different prompts answering different questions, so sharing one score
-    across them would stamp a hypothesis score onto a confirmed row."""
+    across them would stamp a hypothesis score onto a confirmed row.
+
+    The matched LINE ITEM is part of the key too: once a topic is split, two
+    markets of one client can match the SAME omnibus topic with the same aspect
+    but on DIFFERENT asks, so the re-rank text (which carries the specific ask)
+    differs and the pairs must be scored separately. Blank for un-split topics,
+    so the grouping is unchanged there."""
     groups: dict[tuple, list[int]] = {}
     for idx, row in candidates.iterrows():
         key = (
@@ -590,6 +725,7 @@ def rerank_groups(candidates: pd.DataFrame) -> list[list[int]]:
             str(row.get('agency') or ''),
             str(row.get('topic_number') or row.get('title') or ''),
             str(row.get('aspect_label') or ''),
+            str(row.get('line_item_label') or ''),
             str(row.get('market_kind') or ''),
         )
         groups.setdefault(key, []).append(int(idx))
