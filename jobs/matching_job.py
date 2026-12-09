@@ -276,7 +276,10 @@ async def _generate_email_batch(
                 ), 'subject_line'),
                 _safe(async_josiah_copy(
                     company_summary=str(row.get('company_summary', '') or ''),
-                    grant_summary=str(row.get('grant_summary', '') or ''),
+                    # Write to the specific matched ask, not the whole omnibus
+                    # bundle; falls back to the full summary for an un-split topic.
+                    grant_summary=str(row.get('matched_line_item_text')
+                                      or row.get('grant_summary', '') or ''),
                     word_limit=message_cfg.get('word_limit', 15),
                     anth_client=anth,
                     system_override=message_cfg.get('system') or None,
@@ -352,7 +355,10 @@ def _flush_segment(
                 continue
             slim = {
                 'company_summary': row.get('company_summary', ''),
-                'grant_summary':   row.get('grant_summary',   ''),
+                # Judge the specific matched ask, not the whole omnibus bundle;
+                # falls back to the full summary for an un-split topic.
+                'grant_summary':   (row.get('matched_line_item_text')
+                                    or row.get('grant_summary', '')),
             }
             if site:
                 if site not in website_map:
@@ -497,7 +503,7 @@ def main(config_blob_path: str) -> None:
     # the topic's contiguous line-item group), so a company matching one ask of a
     # bundled NIH/BAA topic surfaces instead of being averaged away. With no
     # splits in the store this is exactly the old one-vector-per-topic behaviour.
-    grant_embeddings, topic_meta, grant_group, grant_line_labels, _li_texts = (
+    grant_embeddings, topic_meta, grant_group, grant_line_labels, grant_line_texts = (
         am.stack_topic_line_items(topics_df))
     grant_embeddings = grant_embeddings.astype(np.float32)
     grant_seg_starts = (
@@ -567,8 +573,15 @@ def main(config_blob_path: str) -> None:
                     wcol = s + int(np.argmax(li_scores[ci, s:e])) if e > s else s
                     matched_ask = (grant_line_labels[wcol]
                                    if wcol < len(grant_line_labels) else '')
+                    # The matched ask's full text, so the AI yes/no check and the
+                    # outreach email judge the SPECIFIC ask the company matched —
+                    # not the whole omnibus bundle (which the split exists to undo).
+                    # Empty for an un-split topic, where the whole summary is the ask.
+                    matched_text = (grant_line_texts[wcol]
+                                    if wcol < len(grant_line_texts) else '')
                     row = {
-                        'matched_line_item': matched_ask,
+                        'matched_line_item':      matched_ask,
+                        'matched_line_item_text': matched_text,
                         'companyName':     str(contact_row.get('companyName', '') or contact_row.get('company_name', '') or ''),
                         'companyWebsite':  str(contact_row.get('companyWebsite', '') or ''),
                         'firstName':       str(contact_row.get('firstName',      '') or ''),

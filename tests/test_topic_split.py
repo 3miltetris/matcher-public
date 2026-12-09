@@ -39,8 +39,13 @@ def test_is_omnibus_token_is_true():
     assert ts.is_omnibus({'title': 'SBIR', 'grant_summary': body}) is True
 
 
-def test_is_omnibus_very_long_plain_text_is_true():
-    assert ts.is_omnibus({'title': 't', 'grant_summary': 'word ' * 600}) is True
+def test_is_omnibus_long_plain_text_without_signals_is_false():
+    # Length alone is deliberately NOT an omnibus signal — a long single-ask topic
+    # keeps its clean summary and burns no split call.
+    assert ts.is_omnibus({'title': 't', 'grant_summary': 'word ' * 600}) is False
+    # …but add an omnibus token and it qualifies.
+    assert ts.is_omnibus({'title': 't',
+                          'grant_summary': 'areas of interest: ' + 'word ' * 600}) is True
 
 
 def test_is_omnibus_falls_back_to_description():

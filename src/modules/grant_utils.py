@@ -330,20 +330,26 @@ def _bullet_count(text: str) -> int:
 
 def is_omnibus(row) -> bool:
     """True when a topic plausibly bundles several distinct fundable asks and is
-    worth splitting into line items. A genuine bulleted list (≥ `_MIN_BULLETS`
-    bullet-like lines over `_BULLET_MIN_CHARS`) qualifies; otherwise a longer body
-    with an omnibus/areas-of-interest token, or a very long body, does. Short
-    single-ask topics and tiny category indexes are skipped. Accepts a dict or a
-    pandas row."""
+    worth splitting into line items. Two signals, both structural/lexical — length
+    alone is deliberately NOT one, so a long but single-ask topic keeps its clean
+    summary and does not burn a split call:
+
+    - a genuine bulleted list (≥ `_MIN_BULLETS` bullet-like lines over
+      `_BULLET_MIN_CHARS`), or
+    - a body ≥ `_MIN_OMNIBUS_CHARS` carrying an omnibus / areas-of-interest token
+      ("Interests in … include:", "the following topics", "areas of interest", …)
+      in its text or title.
+
+    Short single-ask topics and tiny category indexes are skipped. Accepts a dict
+    or a pandas row. (The splitter still returns a single line item for anything
+    that turns out to be one ask, so a rare false positive is cheap, not wrong.)"""
     text = _topic_text(row)
     if _bullet_count(text) >= _MIN_BULLETS and len(text) >= _BULLET_MIN_CHARS:
         return True
     if len(text) < _MIN_OMNIBUS_CHARS:
         return False
     title = str(_row_get(row, 'title', '') or '')
-    if _OMNIBUS_TOKENS.search(text) or _OMNIBUS_TOKENS.search(title):
-        return True
-    return len(text) >= 2_500
+    return bool(_OMNIBUS_TOKENS.search(text) or _OMNIBUS_TOKENS.search(title))
 
 
 def ensure_rolling_columns(df: pd.DataFrame) -> pd.DataFrame:
