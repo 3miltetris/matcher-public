@@ -76,6 +76,20 @@ def _normalize_url(url) -> str:
     return url
 
 
+def _primary_company_id(to_list: list) -> str:
+    """The PRIMARY company id out of a v4 association `to` list. HubSpot marks the
+    primary with a HUBSPOT_DEFINED association type whose label is 'Primary'; the
+    list order is not a reliable proxy. Falls back to the first entry when none is
+    labelled primary (the common single-company case)."""
+    for t in (to_list or []):
+        for at in (t.get('associationTypes') or []):
+            cat = str(at.get('associationCategory') or '').upper()
+            lab = str(at.get('label') or '').lower()
+            if cat == 'HUBSPOT_DEFINED' and 'primary' in lab:
+                return str(t.get('toObjectId') or '')
+    return str((to_list[0].get('toObjectId') if to_list else '') or '')
+
+
 class HubSpotQdc:
     """Thin HubSpot CRM reader for the QDC → prospects flow."""
 
@@ -133,8 +147,13 @@ class HubSpotQdc:
     # ── associations (v4) ────────────────────────────────────────────────────
 
     def deal_company_ids(self, deal_ids: list[str]) -> dict[str, str]:
-        """Map each deal id → its first associated company id (deals with no
-        company association are omitted). Batched 100 per request."""
+        """Map each deal id → its PRIMARY associated company id (deals with no
+        company association are omitted). Batched 100 per request. A deal with
+        several associated companies (an end-customer plus the small business, a
+        parent/subsidiary) has a HubSpot-defined *primary* among them, and the v4
+        batch read's `to` order does not guarantee it is first — so pick the
+        primary by association type, falling back to the first only when none is
+        marked."""
         out: dict[str, str] = {}
         for i in range(0, len(deal_ids), 100):
             chunk = deal_ids[i:i + 100]
@@ -145,7 +164,7 @@ class HubSpotQdc:
                 frm = str((r.get('from') or {}).get('id') or '')
                 to  = r.get('to') or []
                 if frm and to:
-                    out[frm] = str(to[0].get('toObjectId') or '')
+                    out[frm] = _primary_company_id(to)
         return {k: v for k, v in out.items() if v}
 
     # ── companies ─────────────────────────────────────────────────────────────

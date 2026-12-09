@@ -120,6 +120,10 @@ _PAGE_TEXT_LIMIT   = 8_000      # chars
 _SUMMARISE_WORKERS = 10
 _EMBED_WORKERS     = 8
 _TOKEN_LIMIT       = 7_500
+# hubspot_qdc daily backfill: research at most this many NEW companies per run
+# when the config omits max_companies_per_run, so a hand/UI-written daily config
+# can't research the whole net-new backlog (~thousands) unattended in one run.
+_QDC_DEFAULT_MAX_PER_RUN = 50
 
 # Deep Research profiling — tasks run server-side in parallel; the job just
 # polls. Deadline leaves headroom for embedding + save within the 7200s
@@ -714,7 +718,13 @@ def main(config_blob_path: str) -> None:
     max_research   = config.get('max_research_companies') or None
     # hubspot_qdc backfill cap: research at most N new companies per run; the
     # overflow is simply NOT written, so it re-qualifies next run (see below).
-    max_per_run    = config.get('max_companies_per_run') or None
+    # Defaults to 50 in hubspot_qdc mode (CLAUDE.md) so a daily config that omits
+    # it drains the backlog ~50/night rather than researching everything at once;
+    # an explicit 0 means no cap. File-upload imports never cap here (absent → None).
+    _mpr           = config.get('max_companies_per_run')
+    if _mpr is None and input_mode == 'hubspot_qdc':
+        _mpr = _QDC_DEFAULT_MAX_PER_RUN
+    max_per_run    = int(_mpr) if _mpr else None
     dry_run        = bool(config.get('dry_run', False))
     dedup_all      = bool(config.get('dedup_all_sources', False))
     # Destination pool (src/modules/pools.py). None = a plain lead-source
