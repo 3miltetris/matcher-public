@@ -64,7 +64,13 @@ src/
     WebScraper/
       web_scraper.py          # WebScraper class — Selenium-based scraper (legacy, unused; goto_url hardcodes headless=False so it cannot run in a container)
     email_generator.py        # async_generate_subject_line, async_josiah_copy
-    grant_utils.py            # normalize_grant_columns() — coalesces description → grant_summary at load time
+    grant_utils.py            # normalize_grant_columns() — coalesces description → grant_summary at load time;
+                              #   also owns record-kind/rolling/ceiling/line-item column defaults + is_omnibus()
+                              #   (Stage: topic split — the dependency-light omnibus classifier)
+    topic_split.py            # Stage: topic split — split an omnibus topic into per-ask line_items (Claude
+                              #   prompt/schema/parse), requirements separated OUT and never embedded,
+                              #   line_item_embed_text + flat pack/read-back (reuses aspect_profile pack/unpack).
+                              #   Mirror of aspect_profile on the TOPIC side; imported by topic-split-job + matchers
     finance_research.py       # Deep Research prompt/schema, JSON parse+repair, digest, cost accounting (Client Research view — financial focus + shared plumbing)
     tech_research.py          # Technology & R&D research schema/prompt/digest (Client Research view — tech focus; reuses finance_research parse/pricing)
     aspect_matching.py        # Streamlit-free scoring + LLM re-rank core (Stage 8) -- unit planning,
@@ -137,6 +143,7 @@ jobs/
   fathom_sync_job.py          # Cloud Run Job — one cheap /meetings sweep → attribute by external invitee domain → fetch transcripts for new calls → store raw JSON + index parquet → Claude per-client digest → write meeting columns (never touches summary/embeddings)
   client_profile_job.py       # Cloud Run Job — merge each client's material rows → Claude aspect + market split (concurrent) → embed each aspect and market narrative → merge near-identical markets → upsert data/client-profiles/profiles.parquet
   deep_research_job.py        # Cloud Run Job — pick due sites → Claude drives headless Chromium per site → dedup vs seen index → embed → write topic parquets per destination agency folder → update the registry
+  topic_split_job.py          # Cloud Run Job (Stage: topic split) — scan processed/ folders → Claude splits each omnibus topic into per-ask line items → embed each → write line_item_embeddings block back onto the topic rows in place (read_modify_write); nightly incremental, 'daily' sentinel
   Dockerfile                  # Image for matching-job (uses requirements.job.txt)
   Dockerfile.sam_gov          # Image for sam-gov-job (uses requirements.sam_gov_job.txt); COPYs src/modules/{anthropic_utils,newsletter}.py
   Dockerfile.contact_import   # Image for contact-import-job — python:3.11-slim + Chromium system libs + playwright install chromium; also COPYs src/modules/{finance,tech}_research.py (shared Deep Research schema) + {pools,aspect_profile}.py + bucket_manager.py (pool routing)
@@ -144,6 +151,7 @@ jobs/
   Dockerfile.fathom_sync      # Image for fathom-sync-job — python:3.11-slim; COPYs src/modules/fathom_client.py + {pools,aspect_profile,finance_research,tech_research}.py + bucket_manager.py (attribution across both pools)
   Dockerfile.client_profile   # Image for client-profile-job — python:3.11-slim; COPYs src/modules/{aspect_profile,pools,finance_research,tech_research}.py + GoogleBucketManager/bucket_manager.py
   Dockerfile.deep_research    # Image for deep-research-job — python:3.11-slim + Chromium system libs + playwright install chromium; COPYs src/modules/{source_registry,browser_agent,source_credentials,browser_session,email_otp,newsletter,anthropic_utils}.py
+  Dockerfile.topic_split      # Image for topic-split-job — python:3.11-slim, no Chromium; COPYs src/modules/{topic_split,aspect_profile,grant_utils,gcs_write,anthropic_utils,finance_research,tech_research}.py + GoogleBucketManager/bucket_manager.py
 
 requirements.txt                    # Streamlit app dependencies (includes aiohttp, tldextract, playwright, google-api-python-client, openpyxl)
 requirements.job.txt                # matching-job dependencies (lean — no Streamlit)
@@ -153,6 +161,7 @@ requirements.drive_sync_job.txt     # drive-sync-job dependencies (anthropic, op
 requirements.fathom_sync_job.txt    # fathom-sync-job dependencies (anthropic, requests, pandas/numpy/pyarrow, GCS — no openai: this job never embeds)
 requirements.client_profile_job.txt # client-profile-job dependencies (anthropic, openai, tiktoken, pandas/numpy/pyarrow, GCS)
 requirements.deep_research_job.txt  # deep-research-job dependencies (anthropic, openai, playwright, beautifulsoup4, tiktoken, pandas/numpy/pyarrow, GCS)
+requirements.topic_split_job.txt    # topic-split-job dependencies (anthropic, openai, tiktoken, pandas/numpy/pyarrow, GCS — same as client_profile_job)
 requirements.intake_web.txt         # intake-web dependencies (fastapi, uvicorn, openai, google-api-python-client, google-cloud-run, pymupdf, tldextract, pandas/numpy/pyarrow, GCS)
 ```
 
@@ -608,8 +617,13 @@ The same schema in two blobs, one per pool (Stage 11) — `aspect_profile.profil
 | `newsletter_reason` | str | The editorial call in one sentence — for a skip, why; `Not checked: …` on failure |
 | `newsletter_model` / `newsletter_checked_at` | str | Model that answered (Haiku after a refusal) / ISO date. **Blank `newsletter_checked_at` = never successfully checked** |
 | `newsletter_reviewed_by` / `newsletter_reviewed_at` | str | Set by a consultant's save in the Newsletter view; cleared by a re-check |
+| `line_items` | str | **Stage: topic split.** JSON array of `[{label, text, keywords}]` — the distinct fundable asks an omnibus topic was split into. Empty for an un-split topic. Written by `topic-split-job`; read via `topic_split.topic_line_items()` |
+| `line_item_labels` | str | `' \| '`-joined ask labels, for display without parsing the JSON |
+| `requirements` | str | JSON array of eligibility/budget/boilerplate strings pulled OUT of the asks — kept for display + the LLM check, **never embedded** |
+| `n_line_items` | int | Number of line items; `0` = not split, and every reader falls back to the single `embeddings` vector |
+| `line_item_embeddings` | list[float] | **Flat** `n_line_items × 1536` float64 vectors of each ask's `label + text + keywords` (same model as `embeddings`). Read via `topic_split.unpack_line_item_embeddings()` — never index directly. The single `embeddings` blob is left untouched alongside it |
 
-Topics stored before Stage 13 simply lack the newsletter columns; every reader tolerates that, and the Newsletter view treats them as unchecked.
+Topics stored before Stage 13 simply lack the newsletter columns; every reader tolerates that, and the Newsletter view treats them as unchecked. Topics not yet reached by the line-item backfill carry `n_line_items` 0 (or lack the columns entirely — `grant_utils.ensure_line_item_columns` backfills defaults on load); a topic is matched on the BEST of its line items where they exist, else on its single `embeddings` vector.
 
 **Rolling-deadline tracking (all sources).** Continuously-open solicitations have no usable deadline, so `due_date`/`close_date` is left honest (`''`/`"Rolling"`, never a fabricated future date) and the rolling state lives in the three columns above. `grant_utils.ensure_rolling_columns()` backfills them with defaults (`is_rolling=False`, `verify_status='unverified'`) on every load via `normalize_grant_columns()`, so parquets written before the feature read cleanly. `grant_utils.drop_dead_topics()` is the single filter every reader uses (`grant_search`, `aspect_match`, `bulk_matching`, `matching_job`, `newsletter`) — it drops both `sam_status=='archived'` and `verify_status=='inactive'`. Each source re-verifies on its **existing** sweep, no new scheduler: SAM.gov's `revision_check` stamps `last_verified_active` on still-live rolling notices and sets `inactive` on archive (rolling notices are already its blank-deadline candidates); the deep-research daily sweep diffs its seen index and expires a rolling opportunity after `_EXPIRE_MISSES` (2) consecutive **complete** sweeps that fail to find it (an agent that stopped early on page budget never expires anything — guards false negatives); Grants.gov has a manual "🔁 Refresh rolling grants" button that re-queries `oppStatus` (closed/archived/gone → inactive). The flag is auto-detected by each screening LLM (`is_rolling` added to the JSON contract) with a blank-deadline fallback, and hand-overridable in the SAM CSV / Grants.gov / Topic Importer review tables. Grant Search surfaces a `Rolling` badge, a `Verified` date column, and a "🔁 Rolling deadlines only" filter.
 
@@ -812,6 +826,12 @@ cc-matcher-bucket-jeg-v1/
     client_profile_2026-08-19_10-30-00.json
   client-profile-jobs/                  # client-profile-job progress + completion status
     client_profile_2026-08-19_10-30-00/
+      status.json
+  topic-split-configs/                  # topic-split-job trigger configs (Stage: topic split)
+    daily_schedule.json                 # nightly all-folders incremental config (run_id: "daily" sentinel)
+    topic_split_2026-12-08_15-53-24_backfill_hhs.json
+  topic-split-jobs/                     # topic-split-job progress + completion status
+    topic_split_2026-12-08_15-53-24_backfill_hhs/
       status.json
   finance-research-runs/                # Client Research run checkpoints — financial focus
                                         #   ALSO written by contact-import-job when an import
@@ -1152,6 +1172,7 @@ Two Cloud Run Jobs run the heavy pipeline work so Streamlit never hits memory or
 | `client-profile-job` | `jobs/client_profile_job.py` | `jobs/Dockerfile.client_profile` | `requirements.client_profile_job.txt` | Client Profiles view |
 | `deep-research-job` | `jobs/deep_research_job.py` | `jobs/Dockerfile.deep_research` | `requirements.deep_research_job.txt` | Funding Sources view + Cloud Scheduler (daily) |
 | `drive-onboard-job` | `jobs/onboard_job.py` | `jobs/Dockerfile.onboard` | `requirements.onboard_job.txt` | Drive Sync view ("Investigate unmatched") + drive-sync chaining (Stage 15) |
+| `topic-split-job` | `jobs/topic_split_job.py` | `jobs/Dockerfile.topic_split` | `requirements.topic_split_job.txt` | Cloud Scheduler (daily) — no view yet (Stage: topic split) |
 
 ### `matching-job` config schema (`job-configs/{run_id}.json`)
 
@@ -2108,6 +2129,110 @@ The Chromium install adds several minutes to the build, as it does for contact-i
 
 ```bash
 gcloud logging read "resource.type=cloud_run_job AND resource.labels.job_name=deep-research-job" \
+  --limit 50 --format "value(textPayload)"
+```
+
+### `topic-split-job` — build, deploy, and manage
+
+**Stage: topic split.** Splits omnibus grant topics already in the store into independently-embedded **line items**, so a company matching ONE ask inside a bundled NIH/BAA/consortium topic is matched against that ask rather than against an averaged whole-topic blob (the topic-side mirror of the Stage 8 company-side multi-aspect split). Motivated by a coworker finding that matching companies against each NCATS bullet separately found ~3× the companies, mostly different ones, than matching the whole-topic blob. Everything the job needs is already on the topic rows, so there is no staging upload — the config just names the folders.
+
+For each topic parquet under `data/all-topics/processed/<folder>/`: load + normalize → keep omnibus rows (`grant_utils.is_omnibus`, dependency-light; re-exported from `topic_split`) not already split (unless `force_resplit`) → Claude splits each into `{line_items:[{label,text,keywords}], requirements:[...]}` (`src/modules/topic_split.py`) → embed each line item (ada-002, 1536 — dot-comparable to company aspect vectors) → fold near-identical line items → write the flat `line_item_embeddings` block + JSON columns **back onto the matching rows in place** via `gcs_write.read_modify_write` (generation-guarded), leaving the single `embeddings` column untouched as the un-split fallback. **Requirements (eligibility/budget/boilerplate) are separated out and NEVER embedded** — they ride on the row for display and the LLM check. Refusals fall back to the other `ASPECT_MODELS` entry; a graceful time budget defers the rest before the task timeout.
+
+Consumers read line items via `aspect_matching.stack_topic_line_items` (Grant Search + Bulk Aspect Match), `matching_job`, and the MCP `search_grants` — each scores best-of across a topic's asks and attributes the winning ask (`matched_line_item`). Un-split topics score on their single vector exactly as before (backward-compatible).
+
+#### Config schema (`topic-split-configs/{run_id}.json`)
+
+```json
+{
+  "run_id":        "topic_split_2026-12-08_15-53-24_backfill_hhs",
+  "folders":       ["HHS"],
+  "model":         "claude-sonnet-4-6",
+  "concurrency":   4,
+  "max_topics":    null,
+  "force_resplit": false,
+  "dry_run":       false
+}
+```
+
+`folders` are `processed/` subfolder names; **empty/absent = all folders**. `concurrency` is clamped 1–8. `max_topics` caps topics split this run (cost guard; `null` = no cap). `force_resplit` re-splits topics that already have line items. `dry_run` runs the Claude calls + embeddings but writes nothing back (so a dry run still COSTS money — it is for validating split quality, not a free preview; the `built[]` sample in the status is how you review it). The daily Cloud Scheduler config is `topic-split-configs/daily_schedule.json` with `"run_id": "daily"` — a sentinel the job replaces with a timestamp at runtime (same pattern as sam-gov/deep-research), so each nightly run writes its own status file.
+
+#### Status schema (`topic-split-jobs/{run_id}/status.json`)
+
+```json
+{
+  "run_id": "...", "state": "running|complete|error", "dry_run": false,
+  "model": "claude-sonnet-4-6", "folders": ["HHS"],
+  "blobs_total": 146, "blobs_done": 146,
+  "topics_split": 254, "topics_errored": 0, "topics_deferred": 0,
+  "line_items_total": 1800,
+  "input_tokens": 0, "output_tokens": 0, "embeddings": 1800, "cost_usd": 7.1,
+  "built": [{"folder": "HHS", "title": "...", "n_line_items": 3, "labels": "A | B | C"}],
+  "errors": [], "warnings": [], "stopped_early": null, "error": null
+}
+```
+
+`state: "running"` is written at start and after every blob (capped `built[]` at 400). `cost_usd` is an informational USD estimate from token counts (a small per-model price map, not billing). `stopped_early` is `"timeout"` (graceful budget) or `"cap"` (`max_topics`).
+
+#### One-time setup (run once — skip if the job already exists)
+
+```bash
+gcloud run jobs create topic-split-job \
+  --image us-central1-docker.pkg.dev/cc-matcher-v1/matcher/topic-split-job:latest \
+  --region us-central1 \
+  --memory 4Gi --cpu 2 \
+  --task-timeout 14400 \
+  --max-retries 0 \
+  --service-account matching-job@cc-matcher-v1.iam.gserviceaccount.com \
+  --set-secrets=ANTHROPIC_API_KEY=anthropic-api-key:latest \
+  --set-secrets=OPENAI_API_KEY=openai-api-key:latest \
+  --project cc-matcher-v1
+
+# Cloud Scheduler's OAuth SA (matching-job@) needs run.admin — the body carries containerOverrides
+gcloud run jobs add-iam-policy-binding topic-split-job \
+  --region us-central1 \
+  --member="serviceAccount:matching-job@cc-matcher-v1.iam.gserviceaccount.com" \
+  --role="roles/run.admin" \
+  --project cc-matcher-v1
+
+# Daily at 9 AM Central — AFTER the sam-gov (5 AM), deep-research (6 AM) and
+# grants-gov (7 AM) intake, so it splits the day's new omnibus topics.
+gcloud scheduler jobs create http topic-split-daily \
+  --schedule="0 9 * * *" \
+  --uri="https://run.googleapis.com/v2/projects/cc-matcher-v1/locations/us-central1/jobs/topic-split-job:run" \
+  --message-body='{"overrides":{"containerOverrides":[{"args":["topic-split-configs/daily_schedule.json"]}]}}' \
+  --oauth-service-account-email=matching-job@cc-matcher-v1.iam.gserviceaccount.com \
+  --location=us-central1 \
+  --time-zone="America/Chicago" \
+  --project cc-matcher-v1
+```
+
+The daily config scans **all folders**, incremental (`force_resplit:false`), `max_topics:250/night` so an unattended run can't spike. The **first few nights** drain the existing non-HHS omnibus backlog ~250/night (HHS was backfilled attended); steady state is just the handful of newly-ingested omnibus topics each day. A nightly run that would split a lot is bounded by the 4 h task timeout and reports `stopped_early`.
+
+**Initial backfill is attended, not the scheduler's job.** Before enabling the nightly incremental job, run the real backfill once per folder scope (`dry_run:false`) so `force_resplit:false` has something to skip — otherwise night 1 would split the whole store unattended. HHS was backfilled 2026-12-08 (~254 topics, ~$7).
+
+#### Build and deploy (run every time `topic_split_job.py`, `topic_split.py`, `grant_utils.py`, or `aspect_profile.py` changes)
+
+```bash
+gcloud builds submit --config cloudbuild.topic_split.yaml --project cc-matcher-v1 .
+
+gcloud run jobs update topic-split-job \
+  --image us-central1-docker.pkg.dev/cc-matcher-v1/matcher/topic-split-job:latest \
+  --region us-central1 --project cc-matcher-v1
+```
+
+#### Trigger a manual backfill / dry run
+
+```bash
+# Write a config to GCS, then execute with its path as the arg.
+gcloud run jobs execute topic-split-job \
+  --args="topic-split-configs/<run_id>.json" \
+  --region us-central1 --project cc-matcher-v1 --async
+```
+
+#### View logs
+
+```bash
+gcloud logging read "resource.type=cloud_run_job AND resource.labels.job_name=topic-split-job" \
   --limit 50 --format "value(textPayload)"
 ```
 
